@@ -46,7 +46,7 @@ See the [no-mistakes quick start](https://kunchenguid.github.io/no-mistakes/star
   Each starts with a usage header comment; keep it accurate when you change behavior.
   Test scripts and helpers in `tests/` are plain bash too.
   `bin/fm-lint.sh` must pass: it is the single owner of the lint definition (the shellcheck file set, config, and pinned shellcheck version), and both CI and the no-mistakes pre-push gate run it, so local and CI can never diverge.
-  It pins one exact shellcheck version and refuses to run under any other; print it with `bin/fm-lint.sh --required-version` and install that build locally.
+  It pins one exact shellcheck version and refuses to run under any other; print it with `bin/fm-lint.sh --required-version`.
   `bin/fm-install-shellcheck.sh <directory>` installs exactly that pinned build, checksum-verified, on macOS and Linux for both aarch64 and x86_64, so lint is verifiable locally without a package manager or admin rights.
   Put that directory ahead of any other `shellcheck` on your `PATH`, because `bin/fm-lint.sh` uses the first one it finds there and refuses a mismatched version.
 - Changes to harness adapters (detection in `bin/fm-harness.sh`, launch and hook mechanics in `bin/fm-spawn.sh`, semantic busy sources and trust gates in `bin/fm-busy-lib.sh`, delivery-only rendered guards in `bin/fm-tmux-lib.sh`, cleanup in `bin/fm-teardown.sh`, and facts in `.agents/skills/harness-adapters/SKILL.md`) must be verified empirically against the real harness, never written from documentation alone.
