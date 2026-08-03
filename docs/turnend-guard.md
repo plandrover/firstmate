@@ -42,7 +42,8 @@ If `jq` is missing or hook stdin is empty, the guard exits 0 because it cannot s
 - Codex registers a `Stop` hook in `.codex/hooks.json`, anchors the executable to the hook process working directory, verifies a Firstmate-shaped hook-bearing root, and passes the original payload to the shared guard.
 - OpenCode listens for `session.idle` in `.opencode/plugins/fm-primary-turnend-guard.js`, lets the watcher coordinator act first, and calls `client.session.promptAsync` once when the guard returns 2.
 - Pi listens for `agent_settled` in `.pi/extensions/fm-primary-turnend-guard.ts`, runs once per logical agent run, and calls `pi.sendUserMessage(..., { deliverAs: "followUp" })` once when the guard returns 2.
-  Firstmate-managed task launches return from that extension before registration under the identity contract owned by `.pi/extensions/lib/fm-pi-session-scope.ts`.
+  Firstmate-managed task launches return from that extension before this registration, and before the session-start nudge, marker write, and watcher command/tool registration in `fm-primary-pi-watch.ts`, under the identity contract owned by `.pi/extensions/lib/fm-pi-session-scope.ts`.
+  The `tool_call` handler backing [`arm-pretool-check.md`](arm-pretool-check.md) and [`cd-guard.md`](cd-guard.md) registers unconditionally regardless of that identity contract, matching Claude's and Codex's unconditional PreToolUse wiring of the same two scripts; each seatbelt script still owns its own scope and stays inert when it does not apply.
 - Grok registers a `Stop` hook in `.grok/hooks/fm-primary-turnend-guard.json` and delegates capability selection to `bin/fm-turnend-guard-grok.sh`.
   The tracked Claude Stop entries are inert when `GROK_AGENT` is present, so Grok's Claude-compatible settings loading cannot create a second continuation path.
 

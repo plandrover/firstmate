@@ -147,13 +147,18 @@ turnend.default(pi);
 watch.default(pi);
 
 if (process.env.EXPECTED === "quarantined") {
-  if (handlers.size !== 0) throw new Error(`quarantined extensions registered handlers: ${[...handlers.keys()]}`);
+  const primaryOnlyHandlers = [...handlers.keys()].filter((key) => key !== "tool_call");
+  if (primaryOnlyHandlers.length !== 0) throw new Error(`quarantined extensions registered primary-only handlers: ${primaryOnlyHandlers}`);
   if (commands.size !== 0) throw new Error(`quarantined extension registered commands: ${[...commands.keys()]}`);
   if (tools.size !== 0) throw new Error(`quarantined extension registered tools: ${[...tools.keys()]}`);
   if (customMessages.length !== 0 || followUps.length !== 0) throw new Error("quarantined extension sent a message");
   if (existsSync(`${process.env.FM_HOME}/state/.pi-turnend-extension-loaded`)) throw new Error("quarantined turn-end extension wrote its loaded marker");
   if (existsSync(`${process.env.FM_HOME}/state/.pi-watch-extension-loaded`)) throw new Error("quarantined watcher extension wrote its loaded marker");
   if (existsSync(process.env.FM_PRIMARY_ACTION_LOG)) throw new Error(`quarantined extension invoked a primary command: ${readFileSync(process.env.FM_PRIMARY_ACTION_LOG, "utf8")}`);
+  const toolCallHandlers = handlers.get("tool_call") ?? [];
+  if (toolCallHandlers.length !== 1) throw new Error(`expected the cross-harness PreToolUse seatbelt relay to still register: ${toolCallHandlers.length}`);
+  const seatbeltResult = await toolCallHandlers[0]({ type: "tool_call", toolName: "bash", input: { command: "echo hi" } });
+  if (seatbeltResult?.block) throw new Error(`seatbelt relay unexpectedly blocked an inert command: ${JSON.stringify(seatbeltResult)}`);
   process.exit(0);
 }
 
