@@ -25,7 +25,15 @@ install_fixture() {
   cp "$ROOT/.pi/extensions/lib/fm-calm-visibility.ts" "$REPO/.pi/extensions/lib/"
   cp "$ROOT/.pi/extensions/lib/fm-operational-input.ts" "$REPO/.pi/extensions/lib/"
   cp "$ROOT/.pi/extensions/lib/fm-pi-session-scope.ts" "$REPO/.pi/extensions/lib/"
-  cp "$ROOT/bin/fm-operational-input.sh" "$REPO/bin/"
+  printf '# Firstmate fixture\n' > "$REPO/AGENTS.md"
+  cp \
+    "$ROOT/bin/fm-arm-command-policy.mjs" \
+    "$ROOT/bin/fm-arm-pretool-check.sh" \
+    "$ROOT/bin/fm-cd-command-policy.mjs" \
+    "$ROOT/bin/fm-cd-pretool-check.sh" \
+    "$ROOT/bin/fm-operational-input.sh" \
+    "$REPO/bin/"
+  git init -q "$REPO"
 
   cat > "$REPO/node_modules/@earendil-works/pi-coding-agent/package.json" <<'JSON'
 {"name":"@earendil-works/pi-coding-agent","type":"module","exports":"./index.js"}
@@ -79,12 +87,6 @@ printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
 trap 'exit 0' TERM INT
 while [ ! -e "${FM_STOP_FILE:?}" ]; do sleep 0.02; done
 SH
-  for script in fm-arm-pretool-check.sh fm-cd-pretool-check.sh; do
-    cat > "$REPO/bin/$script" <<'SH'
-#!/usr/bin/env bash
-exit 0
-SH
-  done
   chmod +x "$REPO/bin/"*.sh
 }
 
@@ -159,11 +161,16 @@ if (process.env.EXPECTED === "quarantined") {
   if (toolCallHandlers.length !== 1) throw new Error(`expected the cross-harness PreToolUse seatbelt relay to still register: ${toolCallHandlers.length}`);
   const seatbeltResult = await toolCallHandlers[0]({ type: "tool_call", toolName: "bash", input: { command: "echo hi" } });
   if (seatbeltResult?.block) throw new Error(`seatbelt relay unexpectedly blocked an inert command: ${JSON.stringify(seatbeltResult)}`);
+  const cdSeatbeltResult = await toolCallHandlers[0]({ type: "tool_call", toolName: "bash", input: { command: "cd projects/example" } });
+  if (cdSeatbeltResult?.block !== true) throw new Error(`seatbelt relay allowed a primary-copy cd attempt: ${JSON.stringify(cdSeatbeltResult)}`);
+  const armSeatbeltResult = await toolCallHandlers[0]({ type: "tool_call", toolName: "bash", input: { command: "bin/fm-watch-arm.sh &" } });
+  if (armSeatbeltResult?.block !== true) throw new Error(`seatbelt relay allowed unsafe watcher-arm execution: ${JSON.stringify(armSeatbeltResult)}`);
   process.exit(0);
 }
 
 if (!handlers.has("session_start")) throw new Error("primary session_start handler was not registered");
 if (!handlers.has("agent_settled")) throw new Error("primary turn-end guard was not registered");
+if ((handlers.get("tool_call") ?? []).length !== 1) throw new Error("primary session did not retain exactly one shared PreToolUse seatbelt relay");
 if (!commands.has("fm-watch-arm-pi")) throw new Error("primary watcher command was not registered");
 if (!tools.has("fm_watch_arm_pi")) throw new Error("primary watcher tool was not registered");
 for (const handler of handlers.get("session_start") ?? []) await handler({ reason: "startup" }, {});
@@ -227,7 +234,7 @@ run_managed_task_cases() {
     FM_PI_MANAGED_LAUNCH=1 FM_PI_SESSION_ROLE=task FM_PI_HARNESS="$harness" \
       run_extension_case quarantined
   done
-  pass "ordinary Pi and pi-signed task identities quarantine both repo-local primary extensions before side effects"
+  pass "ordinary Pi and pi-signed task identities retain shared PreToolUse seatbelts without primary lifecycle ownership"
 }
 
 run_invalid_identity_cases() {

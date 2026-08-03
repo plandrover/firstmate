@@ -143,7 +143,7 @@ tests/fm-pi-primary-types.test.sh
 ```text
 ok - an ordinary trusted Pi primary keeps startup, turn-end, and singleton monitoring behavior
 ok - Pi and pi-signed persistent second-mate identities retain primary behavior
-ok - ordinary Pi and pi-signed task identities quarantine both repo-local primary extensions before side effects
+ok - ordinary Pi and pi-signed task identities retain shared PreToolUse seatbelts without primary lifecycle ownership
 ok - partial, missing, empty, and malformed managed identities never grant primary authority
 all fm-pi-session-scope tests passed
 ok - pi receives --model and --thinking max profile flags
@@ -154,6 +154,7 @@ all fm-busy-adapter-wiring tests passed
 ok - tracked Pi extensions pass strict no-emit typecheck against Pi 0.83.0
 ```
 
+The task-role scope check invokes the production `fm-cd-pretool-check.sh` and `fm-arm-pretool-check.sh` paths through Pi's public `tool_call` handler: a benign command remains allowed, while a persistent primary-copy `cd` and background watcher-arm execution are blocked without registering primary lifecycle handlers, commands, tools, or markers.
 The `pi-signed` executable was not installed on the 2026-08-02 host, so the live process pass used Pi 0.83.0 with both `FM_PI_HARNESS=pi` and `FM_PI_HARNESS=pi-signed` identity rows.
 The exact signed wrapper had already completed the shared extension and session-start path on 0.82.0 on 2026-07-27, and the deterministic scope and spawn tests continue to require identical role behavior for both executable identities.
 
