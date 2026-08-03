@@ -60,6 +60,109 @@ The Ahoy first-message boundary was reverified on 2026-07-22 with Pi 0.81.1 and 
 Marked current operational input and the two exact legacy compatibility shapes selected Bearings, while genuine near-miss captain messages remained real boundaries.
 The detailed reconciliation and task chronology stay in the private audit report and PR evidence.
 
+## Pi task and primary session scope
+
+The scope boundary was reproduced and corrected on 2026-08-02 with Pi 0.83.0 in one disposable Firstmate clone, one ordinary linked task copy, and one linked second-mate home.
+The same command shapes were run before and after the correction so project trust, extension discovery, and launch role were the only relevant variables.
+
+The reproduced boundary is classified as follows.
+
+- Expected behavior: the ordinary worker loads only its explicit task extension for semantic busy events and turn-end notification, while the primary and second mate load both primary extensions.
+- Observed control behavior: `--approve` caused Pi project discovery to load `.pi/extensions/fm-primary-turnend-guard.ts` and `.pi/extensions/fm-primary-pi-watch.ts` in the ordinary linked task copy as soon as trust resolved.
+- Initiating trigger: project trust enabled automatic `.pi/extensions` discovery in the Firstmate task copy; the explicit task extension did not disable project discovery.
+- Masking guard: invoking `/fm-watch-arm-pi` reached the existing session-lock check, which refused with `watcher: not armed - no live session holds the lock` and started no watcher.
+- Visible symptom: the ordinary worker exposed the `fm-watch-arm-pi` command, the `fm_watch_arm_pi` tool, primary tool guidance, and both primary loaded-marker artifacts even though the lock refusal prevented ownership transfer.
+
+The live RPC command shape for the ordinary worker was:
+
+```sh
+cd "$LAB/worker"
+printf '%s\n' \
+  '{"id":"commands","type":"get_commands"}' \
+  '{"id":"messages","type":"get_messages"}' |
+  env FM_PI_MANAGED_LAUNCH=1 FM_PI_SESSION_ROLE=task FM_PI_HARNESS=pi \
+    FM_REPRO_LOG="$LAB/worker-probe.log" \
+    FM_TASK_REPRO_LOG="$LAB/worker-task.log" \
+    pi --mode rpc --approve --no-session --no-context-files \
+      --no-skills --no-prompt-templates --no-themes \
+      -e "$LAB/probe.ts" -e "$LAB/task.pi-ext.ts"
+```
+
+Corrected observed result:
+
+```text
+worker tools: bash, edit, find, grep, ls, read, write
+worker commands: calm, llama
+worker messages: []
+worker primary loaded markers: none
+worker task extension: factory loaded
+```
+
+The real provider path then verified the generated task lifecycle shape independently of the primary extensions:
+
+```sh
+cd "$LAB/worker"
+env FM_PI_MANAGED_LAUNCH=1 FM_PI_SESSION_ROLE=task FM_PI_HARNESS=pi \
+  FM_TASK_REPRO_LOG="$LAB/worker-task-live.log" \
+  pi --print --approve --no-session --no-context-files \
+    --no-skills --no-prompt-templates --no-themes --tools read \
+    --model openai-codex/gpt-5.6-sol --thinking low \
+    -e "$LAB/task.pi-ext.ts" 'Reply exactly WORKER_TASK_OK.'
+```
+
+Observed output and events:
+
+```text
+WORKER_TASK_OK
+task events: factory, agent-start, turn-end, agent-settled
+```
+
+The primary control omitted both managed-launch variables and used the same trusted repository plus RPC probe.
+It retained `fm-watch-arm-pi`, `fm_watch_arm_pi`, both loaded markers, and exactly one hidden `firstmate-sessionstart-nudge` message.
+The second-mate control used the launch shape below from its marked isolated home and produced the same primary registrations, markers, and startup nudge:
+
+```sh
+env FM_HOME="$LAB/secondmate" \
+  FM_PI_MANAGED_LAUNCH=1 FM_PI_SESSION_ROLE=primary FM_PI_HARNESS=pi \
+  pi --mode rpc --approve --no-session --no-context-files \
+    --no-skills --no-prompt-templates --no-themes \
+    -e "$LAB/probe.ts" \
+    -e .pi/extensions/fm-primary-turnend-guard.ts \
+    -e .pi/extensions/fm-primary-pi-watch.ts
+```
+
+Deterministic regression output on the same date was:
+
+```sh
+tests/fm-pi-session-scope.test.sh
+tests/fm-spawn-dispatch-profile.test.sh
+tests/fm-busy-adapter-wiring.test.sh
+tests/fm-pi-primary-types.test.sh
+```
+
+```text
+ok - an ordinary trusted Pi primary keeps startup, turn-end, and singleton monitoring behavior
+ok - Pi and pi-signed persistent second-mate identities retain primary behavior
+ok - ordinary Pi and pi-signed task identities retain shared PreToolUse seatbelts without primary lifecycle ownership
+ok - partial, missing, empty, and malformed managed identities never grant primary authority
+all fm-pi-session-scope tests passed
+ok - pi receives --model and --thinking max profile flags
+ok - pi-signed shares Pi launch semantics while preserving its configured and recorded identity
+ok - pi-signed is a distinct persistent secondmate runtime with shared Pi supervision semantics
+ok - pi extension reports agent_start busy, settles idle only via ctx.isIdle(), and keeps turn_end a notification
+all fm-busy-adapter-wiring tests passed
+ok - tracked Pi extensions pass strict no-emit typecheck against Pi 0.83.0
+```
+
+The task-role scope check invokes the production `fm-cd-pretool-check.sh` and `fm-arm-pretool-check.sh` paths through Pi's public `tool_call` handler: a benign command remains allowed, while a persistent primary-copy `cd` and background watcher-arm execution are blocked without registering primary lifecycle handlers, commands, tools, or markers.
+The `pi-signed` executable was not installed on the 2026-08-02 host, so the live process pass used Pi 0.83.0 with both `FM_PI_HARNESS=pi` and `FM_PI_HARNESS=pi-signed` identity rows.
+The exact signed wrapper had already completed the shared extension and session-start path on 0.82.0 on 2026-07-27, and the deterministic scope and spawn tests continue to require identical role behavior for both executable identities.
+
+Compatibility inspection covered every supported launch identity and runtime transport affected by `fm-spawn`.
+Only the `pi|pi-signed` launch-template branch adds the internal role metadata; the inspected `claude`, `codex`, `opencode`, `grok`, and `kimi` branches are unchanged.
+The tmux, Herdr, Zellij, Orca, and cmux adapters all receive the completed launch as literal text through `spawn_send_literal`, so the shell assignment prefix needs no backend-specific path and changes none of their endpoint, isolation, or submission contracts.
+Raw unverified launch commands remain unchanged and receive no inferred Pi role.
+
 ## Semantic busy state
 
 The per-adapter semantic sources behind [`bin/fm-busy-lib.sh`](../../bin/fm-busy-lib.sh) were live-verified on 2026-07-28 against firstmate-launched workers wired exactly as `fm-spawn` writes them.

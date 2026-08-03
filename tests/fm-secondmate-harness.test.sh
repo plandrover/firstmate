@@ -2178,8 +2178,12 @@ test_config_reread_bootstrap_path_and_spawn_flexibility() {
   assert_no_reread_pending "$sm"
   assert_no_reread_instructions "$sm"
   launch=$(cat "$launchlog")
-  assert_contains "$launch" "pi" \
-    "explicit --harness pi must still win over configured codex defaults"
+  assert_contains "$launch" "FM_PI_MANAGED_LAUNCH=1 FM_PI_SESSION_ROLE=primary FM_PI_HARNESS=pi pi -e '" \
+    "explicit --harness pi must retain primary second-mate scope while winning over configured codex defaults"
+  assert_contains "$launch" "/.pi/extensions/fm-primary-turnend-guard.ts' -e '" \
+    "explicit --harness pi lost the second-mate turn-end extension"
+  assert_contains "$launch" "/.pi/extensions/fm-primary-pi-watch.ts'" \
+    "explicit --harness pi lost the second-mate watcher extension"
   pass "B18 bootstrap config reread path works; spawn flexibility remains defaults-only"
 }
 
