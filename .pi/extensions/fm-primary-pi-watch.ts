@@ -22,6 +22,7 @@ import {
   FIRSTMATE_CALM_PRESENTATION_EVENT,
 } from "./lib/fm-calm-visibility.ts";
 import { encodeFirstmateOperationalInput } from "./lib/fm-operational-input.ts";
+import { primaryPiSessionEnabled } from "./lib/fm-pi-session-scope.ts";
 
 type ArmResult = {
   ok: boolean;
@@ -101,6 +102,7 @@ const shuttingDownMessage = "watcher: not armed - Pi session is shutting down";
 
 let nextGenerationId = 0;
 let activeGeneration: SessionGeneration | null = null;
+let cleanupRegistered = false;
 const armReadiness = new WeakMap<ChildProcess, Promise<boolean>>();
 const armClose = new WeakMap<ChildProcess, Promise<void>>();
 
@@ -215,9 +217,14 @@ function stopGeneration(generation: SessionGeneration): void {
 const cleanupOnProcessExit = () => {
   if (activeGeneration) stopGeneration(activeGeneration);
 };
-process.once("exit", cleanupOnProcessExit);
 
 export default function (pi: ExtensionAPI) {
+  if (!primaryPiSessionEnabled()) return;
+  if (!cleanupRegistered) {
+    process.once("exit", cleanupOnProcessExit);
+    cleanupRegistered = true;
+  }
+
   let generation = createGeneration();
   activateGeneration(generation);
 

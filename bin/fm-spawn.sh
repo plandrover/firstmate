@@ -111,6 +111,8 @@
 #     __PITURNEND__ absolute path to .pi/extensions/fm-primary-turnend-guard.ts in a pi secondmate home
 #     __PIWATCH__   absolute path to .pi/extensions/fm-primary-pi-watch.ts in a pi secondmate home
 #     __OPINPUT__   absolute path to the canonical operational-input encoder
+#   Pi-family templates also set the internal managed-launch and task-vs-primary
+#   role metadata interpreted by .pi/extensions/lib/fm-pi-session-scope.ts.
 # Verified per-harness turn-end hooks are installed automatically where enabled; some live outside the worktree.
 # Kimi uses one surgically installed Firstmate region in $HOME/.kimi-code/config.toml,
 # a firstmate-owned global hook and registry, and a gitignored per-task pointer.
@@ -530,7 +532,14 @@ case "$ARG3" in
 esac
 
 case "$HARNESS" in
-  pi|pi-signed) LAUNCH="FM_PI_HARNESS=$HARNESS $LAUNCH" ;;
+  pi|pi-signed)
+    if [ "$KIND" = secondmate ]; then
+      PI_SESSION_ROLE=primary
+    else
+      PI_SESSION_ROLE=task
+    fi
+    LAUNCH="FM_PI_MANAGED_LAUNCH=1 FM_PI_SESSION_ROLE=$PI_SESSION_ROLE FM_PI_HARNESS=$HARNESS $LAUNCH"
+    ;;
 esac
 
 # pi-signed is an explicitly selected executable identity, not an alias that may
