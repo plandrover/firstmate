@@ -49,8 +49,11 @@ batched digest rather than per-wake injections.
    The daemon is **presence-gated**: it injects escalations only while
    `state/.afk` exists, and stays quiet otherwise.
 
-3. **Do not separately arm `fm-watch.sh`.** The daemon manages the watcher as
-   its child; the singleton lock no-ops a stray arm harmlessly.
+3. **Do not separately arm `fm-watch.sh`.**
+   The daemon manages the watcher as its child.
+   On Pi and pi-signed, `bin/fm-afk-launch.sh` waits for the loaded extension to retire its exact arm before daemon launch, and `fm_watch_arm_pi` remains a truthful no-op while `state/.afk` exists.
+   On the supported return path, the same launcher stops the daemon first and waits for the extension to establish one normal watcher before completing return.
+   The exact generation-bound request/ack mechanics live only in the launcher's header, and a missing acknowledgement aborts rather than racing the two owners.
 
 4. **Acknowledge** in `AGENTS.md` section 9 language: "Captain, away mode is active; I will batch routine updates and surface only decisions, failures, credentials, or review-ready work until you return."
 
@@ -63,6 +66,7 @@ No `/back` is needed. The first genuine message is the return signal:
   That script owns correct-ordered daemon shutdown, durable wake draining, escalation and wedge evidence, and the return-catch-up gate.
   If it reports a firstmate-actionable `blocked:` event, remediate it immediately through the normal lifecycle, or explicitly reclassify it with a durable reason and close its decision key with `resolved [key=...]`, then run `bin/fm-afk-return.sh check`.
   Once the daemon stops, resume full per-wake responsiveness through the emitted primary-harness supervision protocol while blocker handling proceeds, so the gate never creates a blind wait.
+  For Pi and pi-signed, the return script has already waited for extension-owned normal supervision to become ready, so do not call `fm_watch_arm_pi` as an extra return step.
   Do not answer a Bearings request or perform any other ordinary captain work until the check exits successfully.
 - A message **with** the current operational prefix (`FM_OPERATIONAL_PREFIX`, U+2063 INVISIBLE SEPARATOR followed by `FIRSTMATE_OP: `), or a legacy bare `FM_INJECT_MARK` daemon escalation -> stay afk and process it.
 - Re-invoking `/afk` while already away -> stay afk (refresh the flag); this
