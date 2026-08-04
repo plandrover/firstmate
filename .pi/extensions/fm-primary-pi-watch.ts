@@ -71,6 +71,8 @@ type SessionGeneration = {
   away: boolean;
   ownershipEpoch: number;
   ownershipWatcher: FSWatcher | null;
+  ownershipObserverFailures: number;
+  ownershipObserverRecoveryTimer: ReturnType<typeof setTimeout> | null;
   reconcileRequested: boolean;
   reconcileRunning: boolean;
 };
@@ -282,6 +284,8 @@ function createGeneration(): SessionGeneration {
     away: false,
     ownershipEpoch: 0,
     ownershipWatcher: null,
+    ownershipObserverFailures: 0,
+    ownershipObserverRecoveryTimer: null,
     reconcileRequested: false,
     reconcileRunning: false,
   };
@@ -306,6 +310,8 @@ function stopGeneration(generation: SessionGeneration): void {
   generation.stopping = true;
   generation.ownershipWatcher?.close();
   generation.ownershipWatcher = null;
+  if (generation.ownershipObserverRecoveryTimer) clearTimeout(generation.ownershipObserverRecoveryTimer);
+  generation.ownershipObserverRecoveryTimer = null;
   generation.reconcileRequested = false;
   if (generation.retryTimer) clearTimeout(generation.retryTimer);
   generation.retryTimer = null;
@@ -343,9 +349,9 @@ export default function (pi: ExtensionAPI) {
     !calmPresentation.stockExportRendering &&
     !calmTranscriptClassIsVisible(itemClass);
 
-  async function sendWake(owner: SessionGeneration, message: string): Promise<void> {
+  async function sendWake(owner: SessionGeneration, message: string, options: { forceDeliver?: boolean } = {}): Promise<void> {
     if (!generationIsLive(owner)) return;
-    if (awayModeActive() || owner.away) {
+    if (!options.forceDeliver && (awayModeActive() || owner.away)) {
       queueOwnershipReconcile(owner);
       return;
     }
@@ -356,8 +362,8 @@ export default function (pi: ExtensionAPI) {
     await pi.sendUserMessage(content, { deliverAs: "followUp" });
   }
 
-  function surfaceFailure(owner: SessionGeneration, message: string): void {
-    void sendWake(owner, message).catch(() => {
+  function surfaceFailure(owner: SessionGeneration, message: string, options?: { forceDeliver?: boolean }): void {
+    void sendWake(owner, message, options).catch(() => {
       // Pi owns delivery errors; continuity restoration never waits on prompting.
     });
   }
@@ -656,9 +662,31 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  function scheduleOwnershipObserverRecovery(owner: SessionGeneration, message: string): void {
+    if (!generationIsLive(owner) || owner.ownershipObserverRecoveryTimer) return;
+    owner.ownershipObserverFailures += 1;
+    if (owner.ownershipObserverFailures > retryLimit) {
+      surfaceFailure(
+        owner,
+        `${message}\nwatcher: FAILED - Pi extension could not restore away-mode ownership observation after ${retryLimit} retries; away entry or return will not resume automatically until a fresh session starts`,
+        { forceDeliver: true },
+      );
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (owner.ownershipObserverRecoveryTimer === timer) owner.ownershipObserverRecoveryTimer = null;
+      startOwnershipObserver(owner);
+    }, retryDelay(owner.ownershipObserverFailures));
+    timer.unref();
+    owner.ownershipObserverRecoveryTimer = timer;
+  }
+
   function startOwnershipObserver(owner: SessionGeneration): void {
+    if (!generationIsLive(owner)) return;
     owner.ownershipWatcher?.close();
     owner.ownershipWatcher = null;
+    if (owner.ownershipObserverRecoveryTimer) clearTimeout(owner.ownershipObserverRecoveryTimer);
+    owner.ownershipObserverRecoveryTimer = null;
     mkdirSync(state, { recursive: true });
     try {
       const observer = watch(state, { persistent: false }, (_event, filename) => {
@@ -670,12 +698,13 @@ export default function (pi: ExtensionAPI) {
       observer.on("error", (error) => {
         if (owner.ownershipWatcher === observer) owner.ownershipWatcher = null;
         observer.close();
-        surfaceFailure(owner, `watcher: FAILED - Pi extension lost away-mode ownership observation: ${error.message}`);
+        if (!generationIsLive(owner)) return;
+        scheduleOwnershipObserverRecovery(owner, `watcher: FAILED - Pi extension lost away-mode ownership observation: ${error.message}`);
       });
       owner.ownershipWatcher = observer;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      surfaceFailure(owner, `watcher: FAILED - Pi extension could not observe away-mode ownership: ${message}`);
+      scheduleOwnershipObserverRecovery(owner, `watcher: FAILED - Pi extension could not observe away-mode ownership: ${message}`);
     }
     queueOwnershipReconcile(owner);
   }

@@ -61,6 +61,33 @@ export const Type = {
 JS
 }
 
+# A --require preload that forces the first N calls to node:fs's watch() to
+# fail asynchronously, so tests can drive the ownership observer's bounded
+# recovery path without depending on a platform-specific native fs.watch
+# failure. Every call is appended to FM_TEST_WATCH_CALL_LOG.
+write_pi_watch_observer_error_preload() {
+  local path=$1
+  cat > "$path" <<'JS'
+const fs = require("node:fs");
+const realWatch = fs.watch;
+let calls = 0;
+const forceErrors = Number(process.env.FM_TEST_FORCE_WATCH_ERRORS || "0");
+fs.watch = function patchedWatch(...args) {
+  calls += 1;
+  const count = calls;
+  fs.appendFileSync(process.env.FM_TEST_WATCH_CALL_LOG, `${count}\n`);
+  const watcher = realWatch.apply(fs, args);
+  if (count <= forceErrors) {
+    setTimeout(() => {
+      watcher.emit("error", new Error(`forced test watch error ${count}`));
+      watcher.close();
+    }, 5);
+  }
+  return watcher;
+};
+JS
+}
+
 test_pi_extension_reports_external_healthy_watcher() {
   local repo home plugin out status
   repo="$TMP_ROOT/pi-external-healthy-root"
@@ -1296,6 +1323,145 @@ EOF
   pass "Pi process-exit cleanup stops the attached arm child"
 }
 
+test_pi_ownership_observer_recovers_and_reconciles() {
+  local repo home plugin preload calls_log out status
+  repo="$TMP_ROOT/pi-observer-recovery-root"
+  home="$TMP_ROOT/pi-observer-recovery-home"
+  preload="$TMP_ROOT/pi-observer-recovery-preload.cjs"
+  calls_log="$TMP_ROOT/pi-observer-recovery-calls.log"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_pi_watch_extension_fixture "$repo"
+  plugin="$repo/.pi/extensions/fm-primary-pi-watch.ts"
+  : > "$repo/bin/fm-watch-arm.sh"
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  write_pi_watch_observer_error_preload "$preload"
+  out=$(FM_TEST_FORCE_WATCH_ERRORS=1 FM_TEST_WATCH_CALL_LOG="$calls_log" PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_WATCH_REARM_RETRY_BASE_MS=80 FM_WATCH_REARM_RETRY_MAX_MS=80 FM_WATCH_REARM_RETRY_LIMIT=2 node --require "$preload" --input-type=module 2>&1 <<'EOF'
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const handlers = new Map();
+const prompts = [];
+const pi = {
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
+  registerCommand() {},
+  registerTool() {},
+  sendUserMessage: async (message) => {
+    prompts.push(message);
+  },
+};
+const calls = () => existsSync(process.env.FM_TEST_WATCH_CALL_LOG)
+  ? readFileSync(process.env.FM_TEST_WATCH_CALL_LOG, "utf8").trim().split("\n").filter(Boolean)
+  : [];
+async function waitFor(predicate, message, attempts = 300) {
+  for (let i = 0; i < attempts; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(message);
+}
+
+writeFileSync(`${process.env.FM_HOME}/state/.afk`, "away\n");
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, {});
+
+await waitFor(() => calls().length === 1, "initial observer watch() call");
+// Give the synthetic error (fired 5ms after creation) time to close the
+// first observer before the request file is written, so nothing but the
+// post-recovery reconcile can discover it.
+await new Promise((resolve) => setTimeout(resolve, 40));
+const requestPath = `${process.env.FM_HOME}/state/.pi-watch-ownership-request`;
+writeFileSync(requestPath, `v1\taway\ttest-token-1\t${process.pid}\t1\n`);
+
+await waitFor(() => calls().length === 2, "recovered observer watch() call");
+const ackPath = `${process.env.FM_HOME}/state/.pi-watch-ownership-ack`;
+await waitFor(() => existsSync(ackPath), "ownership ack after observer recovery");
+const ack = readFileSync(ackPath, "utf8").trim();
+if (ack !== `v1\taway\ttest-token-1\t${process.pid}\t1`) {
+  throw new Error(`unexpected ack after recovery: ${ack}`);
+}
+
+await new Promise((resolve) => setTimeout(resolve, 150));
+if (calls().length !== 2) throw new Error(`recovered observer retried again after success: ${calls().length} calls`);
+if (prompts.length !== 0) throw new Error(`bounded recovery surfaced an unexpected diagnostic: ${prompts.join(" | ")}`);
+await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, {});
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "Pi ownership observer must recover from one fs.watch error and reconcile immediately"
+  [ -z "$out" ] || fail "Pi observer-recovery test printed output: $out"
+  pass "Pi ownership observer recovers from a transient fs.watch error and reconciles once healthy"
+}
+
+test_pi_ownership_observer_bounds_recovery_and_notifies_during_away() {
+  local repo home plugin preload calls_log out status
+  repo="$TMP_ROOT/pi-observer-exhaustion-root"
+  home="$TMP_ROOT/pi-observer-exhaustion-home"
+  preload="$TMP_ROOT/pi-observer-exhaustion-preload.cjs"
+  calls_log="$TMP_ROOT/pi-observer-exhaustion-calls.log"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_pi_watch_extension_fixture "$repo"
+  plugin="$repo/.pi/extensions/fm-primary-pi-watch.ts"
+  : > "$repo/bin/fm-watch-arm.sh"
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  write_pi_watch_observer_error_preload "$preload"
+  out=$(FM_TEST_FORCE_WATCH_ERRORS=999 FM_TEST_WATCH_CALL_LOG="$calls_log" PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_WATCH_REARM_RETRY_BASE_MS=5 FM_WATCH_REARM_RETRY_MAX_MS=10 FM_WATCH_REARM_RETRY_LIMIT=2 node --require "$preload" --input-type=module 2>&1 <<'EOF'
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const handlers = new Map();
+const prompts = [];
+const pi = {
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
+  registerCommand() {},
+  registerTool() {},
+  sendUserMessage: async (message) => {
+    prompts.push(message);
+  },
+};
+const calls = () => existsSync(process.env.FM_TEST_WATCH_CALL_LOG)
+  ? readFileSync(process.env.FM_TEST_WATCH_CALL_LOG, "utf8").trim().split("\n").filter(Boolean)
+  : [];
+async function waitFor(predicate, message, attempts = 500) {
+  for (let i = 0; i < attempts; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(message);
+}
+
+writeFileSync(`${process.env.FM_HOME}/state/.afk`, "away\n");
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, {});
+
+await waitFor(() => prompts.length >= 1, "exhausted-observer diagnostic");
+if (calls().length !== 3) throw new Error(`expected 3 watch() attempts (initial + 2 retries), got ${calls().length}`);
+if (!prompts[0].includes("could not restore away-mode ownership observation after 2 retries")) {
+  throw new Error(`missing bounded-exhaustion diagnostic: ${prompts[0]}`);
+}
+if (!prompts[0].includes("FIRSTMATE WATCHER WAKE")) {
+  throw new Error(`exhausted observer recovery was not force-delivered despite away mode: ${prompts[0]}`);
+}
+
+await new Promise((resolve) => setTimeout(resolve, 150));
+if (calls().length !== 3) throw new Error(`observer recovery retried past its bound: ${calls().length} calls`);
+if (prompts.length !== 1) throw new Error(`observer exhaustion delivered more than one diagnostic: ${prompts.length}`);
+await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, {});
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "Pi ownership observer recovery must stop after its retry bound and still notify during away mode"
+  [ -z "$out" ] || fail "Pi observer-exhaustion test printed output: $out"
+  pass "Pi ownership observer recovery bounds retries and force-delivers a diagnostic even while away"
+}
+
 test_opencode_plugin_package_boundary_is_explicit_esm() {
   local fixture plugin out status
   fixture="$TMP_ROOT/opencode-esm-boundary/.opencode"
@@ -2260,6 +2426,8 @@ test_pi_arm_distinguishes_session_lock_ownership
 test_pi_session_transition_generation_owner
 test_pi_process_exit_cleanup_listener_lifecycle
 test_pi_process_exit_cleanup_stops_arm_child
+test_pi_ownership_observer_recovers_and_reconciles
+test_pi_ownership_observer_bounds_recovery_and_notifies_during_away
 test_opencode_plugin_package_boundary_is_explicit_esm
 test_opencode_primary_watch_plugin_uses_effective_state_home
 test_opencode_primary_watch_plugin_sources_effective_config
