@@ -73,6 +73,7 @@ type SessionGeneration = {
   ownershipWatcher: FSWatcher | null;
   ownershipObserverFailures: number;
   ownershipObserverRecoveryTimer: ReturnType<typeof setTimeout> | null;
+  ownershipObserverStabilityTimer: ReturnType<typeof setTimeout> | null;
   reconcileRequested: boolean;
   reconcileRunning: boolean;
 };
@@ -117,6 +118,7 @@ const extensionVersion = `sha256:${createHash("sha256").update(readFileSync(exte
 const retryBaseMs = positiveInteger("FM_WATCH_REARM_RETRY_BASE_MS", 250);
 const retryMaxMs = positiveInteger("FM_WATCH_REARM_RETRY_MAX_MS", 4000);
 const retryLimit = positiveInteger("FM_WATCH_REARM_RETRY_LIMIT", 5);
+const ownershipObserverStableMs = positiveInteger("FM_WATCH_OWNERSHIP_OBSERVER_STABLE_MS", 30000);
 // 35s on Windows so the budget stays above arm's MSYS confirm default (30s in
 // bin/fm-watch-arm.sh): a slow but successful Git Bash cold start must not be
 // SIGTERMed mid-confirmation. Conditioned on win32 so other platforms keep 12s.
@@ -286,6 +288,7 @@ function createGeneration(): SessionGeneration {
     ownershipWatcher: null,
     ownershipObserverFailures: 0,
     ownershipObserverRecoveryTimer: null,
+    ownershipObserverStabilityTimer: null,
     reconcileRequested: false,
     reconcileRunning: false,
   };
@@ -312,6 +315,8 @@ function stopGeneration(generation: SessionGeneration): void {
   generation.ownershipWatcher = null;
   if (generation.ownershipObserverRecoveryTimer) clearTimeout(generation.ownershipObserverRecoveryTimer);
   generation.ownershipObserverRecoveryTimer = null;
+  if (generation.ownershipObserverStabilityTimer) clearTimeout(generation.ownershipObserverStabilityTimer);
+  generation.ownershipObserverStabilityTimer = null;
   generation.reconcileRequested = false;
   if (generation.retryTimer) clearTimeout(generation.retryTimer);
   generation.retryTimer = null;
@@ -681,12 +686,18 @@ export default function (pi: ExtensionAPI) {
     owner.ownershipObserverRecoveryTimer = timer;
   }
 
+  function clearOwnershipObserverStabilityTimer(owner: SessionGeneration): void {
+    if (owner.ownershipObserverStabilityTimer) clearTimeout(owner.ownershipObserverStabilityTimer);
+    owner.ownershipObserverStabilityTimer = null;
+  }
+
   function startOwnershipObserver(owner: SessionGeneration): void {
     if (!generationIsLive(owner)) return;
     owner.ownershipWatcher?.close();
     owner.ownershipWatcher = null;
     if (owner.ownershipObserverRecoveryTimer) clearTimeout(owner.ownershipObserverRecoveryTimer);
     owner.ownershipObserverRecoveryTimer = null;
+    clearOwnershipObserverStabilityTimer(owner);
     mkdirSync(state, { recursive: true });
     try {
       const observer = watch(state, { persistent: false }, (_event, filename) => {
@@ -697,11 +708,20 @@ export default function (pi: ExtensionAPI) {
       });
       observer.on("error", (error) => {
         if (owner.ownershipWatcher === observer) owner.ownershipWatcher = null;
+        clearOwnershipObserverStabilityTimer(owner);
         observer.close();
         if (!generationIsLive(owner)) return;
         scheduleOwnershipObserverRecovery(owner, `watcher: FAILED - Pi extension lost away-mode ownership observation: ${error.message}`);
       });
       owner.ownershipWatcher = observer;
+      if (owner.ownershipObserverFailures > 0) {
+        const stabilityTimer = setTimeout(() => {
+          if (owner.ownershipObserverStabilityTimer === stabilityTimer) owner.ownershipObserverStabilityTimer = null;
+          if (generationIsLive(owner) && owner.ownershipWatcher === observer) owner.ownershipObserverFailures = 0;
+        }, ownershipObserverStableMs);
+        stabilityTimer.unref();
+        owner.ownershipObserverStabilityTimer = stabilityTimer;
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       scheduleOwnershipObserverRecovery(owner, `watcher: FAILED - Pi extension could not observe away-mode ownership: ${message}`);
