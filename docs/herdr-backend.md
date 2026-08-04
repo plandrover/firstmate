@@ -253,8 +253,11 @@ Pi has no such mechanism.
 `bin/fm-afk-launch.sh` therefore creates a dedicated unfocused Herdr workspace, runs the daemon there with an explicit supervisor target and backend, records the exact daemon pane, and closes only that pane on stop.
 It never splits the captain's active tab and never uses shell `&`.
 Recovery reconciles only the recorded exact id.
+When the active primary is Pi or pi-signed, launch first waits for the exact extension generation to release normal watcher ownership.
+The terminal becomes ready only when the daemon lock is live and a fresh identity-matched watcher descends from that daemon, so a competing singleton holder cannot satisfy readiness.
 
 On stop, the daemon receives termination while `state/.afk` still exists so its final flush can run, the recorded terminal is closed, and the AFK flag is removed last.
+For Pi and pi-signed, return then waits for the same extension generation to establish one ready normal watcher.
 A fresh entry clears stale transient escalation caches, while durable queue and task records remain authoritative.
 
 ## Destructive lab safety

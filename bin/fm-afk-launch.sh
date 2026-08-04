@@ -25,7 +25,11 @@
 #                              non-visible terminal for the detected backend and
 #                              record it. Idempotent: an already-running daemon
 #                              just refreshes state/.afk; a recorded-but-dead
-#                              terminal is reconciled (closed by id) first.
+#                              terminal is reconciled (closed by id) first. When
+#                              the active Pi extension publishes its identity,
+#                              entry waits for its exact away-ownership ack before
+#                              the daemon starts, and return waits for its normal-
+#                              ownership ack after the daemon has stopped.
 #   fm-afk-launch.sh start-native
 #                              Prepare lifecycle state for a harness-native
 #                              background job and record that no terminal exists.
@@ -39,10 +43,25 @@
 # Supported backends: herdr, tmux. Others (zellij, orca, cmux) have no verified
 # non-visible-launch primitive here yet and refuse loudly.
 #
+# Pi watcher-owner handshake (single mechanics owner): the loaded-extension
+# marker keeps version and pid on lines 1-2, then publishes `identity:<value>`
+# and `generation:<number>` on lines 3-4. This launcher acts only when that pid
+# exactly owns state/.lock and its current identity still matches. It atomically
+# writes state/.pi-watch-ownership-request as five tab-separated fields
+# `v1 mode token pid generation`; the extension returns the same five fields in
+# state/.pi-watch-ownership-ack only after the requested owner is established.
+# Entry writes .afk before requesting `away` and starts no daemon before the
+# matching ack. Stop requests `normal` before daemon shutdown, clears .afk only
+# after that shutdown, and waits for the matching ack. Requests are generation-
+# bound and repeatedly republished within one bounded wait, so stale callbacks,
+# dropped file notifications, and pid reuse cannot grant ownership by timing.
+#
 # Test seam: FM_AFK_LAUNCH_ENTRY overrides the command run in the created
 # terminal (default bin/fm-afk-start.sh), so a topology test can run a harmless
 # placeholder instead of a real daemon. FM_SUPERVISOR_TARGET/FM_SUPERVISOR_BACKEND
 # override the captured captain pane/backend (an isolated lab pane in tests).
+# FM_AFK_PI_HANDOFF_ATTEMPTS/POLL and FM_AFK_LAUNCH_READY_ATTEMPTS bound the
+# exact-ack and daemon-owned fresh-beacon waits; tests may shorten them.
 set -u
 
 FM_AFK_LAUNCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,6 +93,16 @@ FM_AFK_LAUNCH_STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 FM_AFK_LAUNCH_RECORD="$FM_AFK_LAUNCH_STATE/.afk-daemon-terminal"
 FM_AFK_LAUNCH_LOCK="$FM_AFK_LAUNCH_STATE/.afk-launch.lock"
 FM_AFK_LAUNCH_WS_LABEL="firstmate-afk-daemon"
+FM_AFK_PI_MARKER="$FM_AFK_LAUNCH_STATE/.pi-watch-extension-loaded"
+FM_AFK_PI_REQUEST="$FM_AFK_LAUNCH_STATE/.pi-watch-ownership-request"
+FM_AFK_PI_ACK="$FM_AFK_LAUNCH_STATE/.pi-watch-ownership-ack"
+FM_AFK_PI_HANDOFF_ATTEMPTS=${FM_AFK_PI_HANDOFF_ATTEMPTS:-300}
+FM_AFK_PI_HANDOFF_POLL=${FM_AFK_PI_HANDOFF_POLL:-0.05}
+FM_AFK_PI_HANDOFF_ACTIVE=0
+FM_AFK_PI_HANDOFF_MODE=
+FM_AFK_PI_HANDOFF_TOKEN=
+FM_AFK_PI_HANDOFF_PID=
+FM_AFK_PI_HANDOFF_GENERATION=
 
 # shellcheck source=bin/fm-backend.sh
 . "$FM_AFK_LAUNCH_DIR/fm-backend.sh"
@@ -146,7 +175,11 @@ fm_afk_launch_lock_release() {
 }
 
 fm_afk_launch_usage() {
-  sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  awk '
+    NR == 1 { next }
+    /^set -u$/ { exit }
+    /^#/ { sub(/^# ?/, ""); print }
+  ' "${BASH_SOURCE[0]}"
 }
 
 # The command run inside the created terminal. Real launch runs the shared
@@ -167,6 +200,101 @@ fm_afk_launch_flag_write() {
   local pending="$FM_AFK_LAUNCH_STATE/.afk.pending.$$"
   date '+%s' > "$pending" || { rm -f "$pending"; return 1; }
   mv "$pending" "$FM_AFK_LAUNCH_STATE/.afk" || { rm -f "$pending"; return 1; }
+}
+
+fm_afk_pi_extension_binding() {
+  local marker_pid marker_identity marker_generation lock_pid current_identity
+  [ -f "$FM_AFK_PI_MARKER" ] && [ -f "$FM_AFK_LAUNCH_STATE/.lock" ] || return 1
+  marker_pid=$(sed -n '2p' "$FM_AFK_PI_MARKER" 2>/dev/null) || return 1
+  marker_identity=$(sed -n '3p' "$FM_AFK_PI_MARKER" 2>/dev/null) || return 1
+  marker_generation=$(sed -n '4p' "$FM_AFK_PI_MARKER" 2>/dev/null) || return 1
+  lock_pid=$(sed -n '1p' "$FM_AFK_LAUNCH_STATE/.lock" 2>/dev/null) || return 1
+  marker_identity=${marker_identity#identity:}
+  marker_generation=${marker_generation#generation:}
+  case "$marker_pid:$lock_pid:$marker_generation" in
+    *[!0-9:]*|:*|*::*|*:) return 1 ;;
+  esac
+  [ "$marker_pid" = "$lock_pid" ] || return 1
+  [ -n "$marker_identity" ] && [ "$marker_identity" != unavailable ] || return 1
+  current_identity=$(fm_pid_identity "$marker_pid" 2>/dev/null) || return 1
+  [ "$current_identity" = "$marker_identity" ] || return 1
+  FM_AFK_PI_BINDING_PID=$marker_pid
+  FM_AFK_PI_BINDING_GENERATION=$marker_generation
+}
+
+fm_afk_pi_handoff_write_request() {
+  local pending
+  pending=$(mktemp "$FM_AFK_LAUNCH_STATE/.pi-watch-ownership-request.pending.XXXXXX") || return 1
+  printf 'v1\t%s\t%s\t%s\t%s\n' \
+    "$FM_AFK_PI_HANDOFF_MODE" "$FM_AFK_PI_HANDOFF_TOKEN" \
+    "$FM_AFK_PI_HANDOFF_PID" "$FM_AFK_PI_HANDOFF_GENERATION" > "$pending" \
+    || { rm -f "$pending"; return 1; }
+  mv "$pending" "$FM_AFK_PI_REQUEST" || { rm -f "$pending"; return 1; }
+}
+
+fm_afk_pi_handoff_begin() {  # <away|normal>
+  local mode=$1
+  case "$mode" in away|normal) ;; *) return 2 ;; esac
+  FM_AFK_PI_HANDOFF_ACTIVE=0
+  FM_AFK_PI_HANDOFF_MODE=$mode
+  FM_AFK_PI_HANDOFF_TOKEN=
+  FM_AFK_PI_HANDOFF_PID=
+  FM_AFK_PI_HANDOFF_GENERATION=
+  if ! fm_afk_pi_extension_binding; then
+    rm -f "$FM_AFK_PI_REQUEST" "$FM_AFK_PI_ACK" 2>/dev/null || true
+    return 0
+  fi
+  FM_AFK_PI_HANDOFF_PID=$FM_AFK_PI_BINDING_PID
+  FM_AFK_PI_HANDOFF_GENERATION=$FM_AFK_PI_BINDING_GENERATION
+  FM_AFK_PI_HANDOFF_TOKEN="$$-${RANDOM:-0}-$(date '+%s')-$mode"
+  rm -f "$FM_AFK_PI_ACK" 2>/dev/null || return 1
+  fm_afk_pi_handoff_write_request || return 1
+  FM_AFK_PI_HANDOFF_ACTIVE=1
+}
+
+fm_afk_pi_handoff_ack_matches() {
+  local schema mode token pid generation extra
+  [ -f "$FM_AFK_PI_ACK" ] || return 1
+  IFS=$'\t' read -r schema mode token pid generation extra < "$FM_AFK_PI_ACK" || return 1
+  [ -z "$extra" ] \
+    && [ "$schema" = v1 ] \
+    && [ "$mode" = "$FM_AFK_PI_HANDOFF_MODE" ] \
+    && [ "$token" = "$FM_AFK_PI_HANDOFF_TOKEN" ] \
+    && [ "$pid" = "$FM_AFK_PI_HANDOFF_PID" ] \
+    && [ "$generation" = "$FM_AFK_PI_HANDOFF_GENERATION" ]
+}
+
+fm_afk_pi_handoff_wait() {
+  local attempt=0
+  [ "$FM_AFK_PI_HANDOFF_ACTIVE" -eq 1 ] || return 0
+  while [ "$attempt" -lt "$FM_AFK_PI_HANDOFF_ATTEMPTS" ]; do
+    if fm_afk_pi_handoff_ack_matches; then
+      fm_afk_launch_log "Pi extension acknowledged $FM_AFK_PI_HANDOFF_MODE-mode watcher ownership"
+      rm -f "$FM_AFK_PI_REQUEST" "$FM_AFK_PI_ACK" 2>/dev/null || true
+      FM_AFK_PI_HANDOFF_ACTIVE=0
+      return 0
+    fi
+    if ! fm_afk_pi_extension_binding \
+      || [ "$FM_AFK_PI_BINDING_PID" != "$FM_AFK_PI_HANDOFF_PID" ] \
+      || [ "$FM_AFK_PI_BINDING_GENERATION" != "$FM_AFK_PI_HANDOFF_GENERATION" ]; then
+      break
+    fi
+    attempt=$((attempt + 1))
+    if [ $((attempt % 10)) -eq 0 ]; then
+      fm_afk_pi_handoff_write_request || break
+    fi
+    sleep "$FM_AFK_PI_HANDOFF_POLL"
+  done
+  fm_afk_launch_log "Pi extension did not acknowledge $FM_AFK_PI_HANDOFF_MODE-mode watcher ownership; refusing to race watcher owners"
+  rm -f "$FM_AFK_PI_REQUEST" "$FM_AFK_PI_ACK" 2>/dev/null || true
+  FM_AFK_PI_HANDOFF_ACTIVE=0
+  return 1
+}
+
+fm_afk_launch_enter_away() {
+  fm_afk_launch_flag_write || return 1
+  fm_afk_pi_handoff_begin away || return 1
+  fm_afk_pi_handoff_wait
 }
 
 # Read the recorded terminal into FM_AFK_REC_BACKEND/FM_AFK_REC_TARGET. The third
@@ -279,15 +407,37 @@ fm_afk_launch_terminal_alive() {  # <backend> <target>
   esac
 }
 
+fm_afk_pid_descends_from() {  # <child-pid> <ancestor-pid>
+  local pid=$1 ancestor=$2 i=0
+  case "$pid:$ancestor" in *[!0-9:]*|:*|*::*|*:) return 1 ;; esac
+  while [ "$i" -lt 12 ] && [ "$pid" -gt 1 ]; do
+    [ "$pid" = "$ancestor" ] && return 0
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    i=$((i + 1))
+  done
+  return 1
+}
+
+fm_afk_daemon_watcher_ready() {
+  local daemon_pid
+  daemon_lock_held_by_live_daemon || return 1
+  daemon_pid=$(daemon_lock_pid 2>/dev/null) || return 1
+  fm_watcher_healthy \
+    "$FM_AFK_LAUNCH_STATE" "$FM_ROOT/bin/fm-watch.sh" \
+    "${FM_GUARD_GRACE:-300}" "$FM_HOME" || return 1
+  fm_afk_pid_descends_from "$FM_WATCHER_HEALTHY_PID" "$daemon_pid"
+}
+
 fm_afk_launch_wait_ready() {  # <backend> <target>
-  local backend=$1 target=$2 attempt=0
+  local backend=$1 target=$2 attempt=0 attempts=${FM_AFK_LAUNCH_READY_ATTEMPTS:-300}
   if [ -n "${FM_AFK_LAUNCH_ENTRY:-}" ]; then
     fm_afk_launch_terminal_alive "$backend" "$target"
     return
   fi
-  while [ "$attempt" -lt 100 ]; do
+  while [ "$attempt" -lt "$attempts" ]; do
     attempt=$((attempt + 1))
-    daemon_lock_held_by_live_daemon && return 0
+    fm_afk_daemon_watcher_ready && return 0
     fm_afk_launch_terminal_alive "$backend" "$target" || return 1
     sleep 0.05
   done
@@ -476,8 +626,8 @@ fm_afk_launch_start() {
 
   if daemon_lock_held_by_live_daemon; then
     fm_afk_launch_record_validate_if_present || return 1
-    if ! fm_afk_launch_flag_write; then
-      fm_afk_launch_log "failed to refresh away-mode flag"
+    if ! fm_afk_launch_enter_away; then
+      fm_afk_launch_log "failed to refresh away-mode watcher ownership"
       return 1
     fi
     fm_afk_launch_log "daemon already running; refreshed away-mode flag (no new terminal)"
@@ -505,8 +655,8 @@ fm_afk_launch_start() {
     fi
   fi
   if [ "$result" -eq 0 ]; then
-    if ! fm_afk_launch_flag_write; then
-      fm_afk_launch_log "failed to write away-mode flag"
+    if ! fm_afk_launch_enter_away; then
+      fm_afk_launch_log "failed to establish away-mode watcher ownership"
       result=1
     fi
   fi
@@ -538,7 +688,7 @@ fm_afk_launch_start_native() {
   fi
   if daemon_lock_held_by_live_daemon; then
     fm_afk_launch_record_validate_if_present || return 1
-    fm_afk_launch_flag_write || return 1
+    fm_afk_launch_enter_away || return 1
     fm_afk_launch_log "daemon already running; refreshed away-mode flag"
     return 0
   fi
@@ -557,7 +707,7 @@ fm_afk_launch_start_native() {
     if ! fm_afk_clear_stale_artifacts "$FM_AFK_LAUNCH_STATE"; then
       fm_afk_launch_log "failed to clear stale away-mode artifacts"
       result=1
-    elif ! fm_afk_launch_flag_write; then
+    elif ! fm_afk_launch_enter_away; then
       result=1
     fi
   fi
@@ -573,13 +723,17 @@ fm_afk_launch_start_native() {
 }
 
 fm_afk_launch_stop() {
-  local pid pid_identity current_identity result=0 read_result
+  local pid pid_identity current_identity result=0 read_result afk_cleared=0
   fm_afk_launch_record_read
   read_result=$?
   if [ "$read_result" -eq 2 ]; then
     fm_afk_launch_log "malformed daemon terminal record; refusing to stop away mode"
     return 1
   fi
+  # Publish the normal-owner request before any shutdown mutation. The Pi
+  # extension will not act on it until .afk clears, while a publication failure
+  # leaves the live away owner untouched.
+  fm_afk_pi_handoff_begin normal || return 1
   # (1) SIGTERM the daemon so its cleanup trap flushes buffered escalations
   # WHILE state/.afk is still present (the exit-ordering fix: clearing .afk
   # first would make that flush a no-op via inject_msg's presence gate).
@@ -616,6 +770,11 @@ fm_afk_launch_stop() {
   # (3) Clear the away-mode flag LAST.
   if ! rm -f "$FM_AFK_LAUNCH_STATE/.afk"; then
     fm_afk_launch_log "failed to clear away-mode flag"
+    result=1
+  else
+    afk_cleared=1
+  fi
+  if [ "$afk_cleared" -eq 1 ] && ! fm_afk_pi_handoff_wait; then
     result=1
   fi
   if [ "$result" -eq 0 ]; then

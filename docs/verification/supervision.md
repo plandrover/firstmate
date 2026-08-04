@@ -290,6 +290,46 @@ Observed guarantee: after ordinary `session_shutdown` for `/new`, `/resume`, and
 Stale prior-generation tool callbacks could not mutate the active child, repeated transitions kept exactly one live arm cycle, and terminal `quit` still refused late rearm.
 Plain Pi and pi-signed share the same tracked `.pi/extensions/fm-primary-pi-watch.ts` path, so both inherit the generation owner; other primary harnesses are not applicable because they do not use this Pi extension lifecycle.
 
+The Pi away-mode owner transition was reproduced and corrected on 2026-08-04 with Pi 0.83.0 available, tmux 3.7b, Node 25.8.1, and macOS 26.3.
+The reproduction separated these three boundaries.
+
+- Initiating trigger: `fm-afk-launch.sh` created `state/.afk` while the loaded Pi extension still owned its long-lived arm child.
+- Masking condition: the daemon remained healthy, its direct watcher repeatedly lost the singleton to that child, and `fm_watch_arm_pi` returned unchanged because the extension still believed its child represented normal continuity.
+- Visible symptom: the singleton pid stayed live while its beacon aged beyond the guard grace, and `fm-guard.sh` emitted `WATCHER DOWN`.
+
+The corrected executable path loads the real tracked extension against an isolated home, starts one arm, enters and exits through the real `fm-afk-launch.sh` lifecycle, and requires exact generation-bound acknowledgements in both directions.
+Entry does not complete until the first arm exits, calls to `fm_watch_arm_pi` report away ownership without launching, a pending retry is cancelled, and return establishes exactly one live successor without a Pi restart.
+The launcher-side counterfactual runs the real watcher, stops it to retain a live singleton pid with a stale beacon, reproduces the guard warning, and separately proves that even a fresh watcher cannot satisfy daemon readiness unless it descends from that exact daemon.
+A live marker that never acknowledges causes entry to roll back instead of starting a competing owner.
+
+Bounded output from the focused pass was:
+
+```sh
+env -u FM_PI_MANAGED_LAUNCH -u FM_PI_SESSION_ROLE -u FM_PI_HARNESS \
+  tests/fm-pi-watch-extension.test.sh
+tests/fm-afk-launch.test.sh
+tests/fm-afk-return.test.sh
+tests/fm-pi-primary-types.test.sh
+```
+
+```text
+ok - Pi away transition retires its arm, makes repair a no-op, and resumes once
+ok - Pi away transition cancels the extension's scheduled retry
+ok - Pi handoff: missing exact ack refuses entry and rolls back away state
+ok - daemon readiness: fresh watcher must descend from the away daemon
+ok - daemon readiness: a live lock holder with a stale beacon is rejected
+ok - daemon readiness: stale live holder reproduces the visible WATCHER DOWN symptom
+ok - daemon readiness: a fresh external watcher cannot mask missing away ownership
+ok - tracked Pi extensions pass strict no-emit typecheck against Pi 0.83.0
+```
+
+Compatibility inspection covered the primary harness and runtime axes before changing the shared launcher.
+Pi and pi-signed share the changed extension and handshake.
+Claude retains its two existing AFK checks in `bin/fm-claude-stop-autoarm.sh`; OpenCode retains its independent `state/.afk` admission check; Codex and Grok retain their foreground-checkpoint and tracked-background protocols; Kimi remains outside primary watcher ownership.
+The shared launcher applies the daemon-owned fresh-watcher readiness check to both supported terminal hosts, tmux and Herdr.
+Zellij, Orca, and cmux still refuse away-daemon terminal launch and therefore cannot enter this handoff path.
+No non-Pi adapter reads or acknowledges the Pi generation records.
+
 Deterministic entry points:
 
 ```sh

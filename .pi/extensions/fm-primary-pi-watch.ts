@@ -8,9 +8,22 @@
 // a new live generation so monitoring can arm again without restarting Pi. Terminal
 // quit leaves the final generation stopped so late callbacks cannot rearm. Stale
 // callbacks from a prior generation are no-ops against the active replacement.
+// Away-mode transfer uses the generation-bound request/ack handshake owned by
+// bin/fm-afk-launch.sh's header. A live generation retires its arm before the
+// away ack, never arms while .afk exists, and establishes a ready arm before the
+// normal ack; ordinary actionable-close ordering and retry bounds stay intact.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  watch,
+  writeFileSync,
+  type FSWatcher,
+} from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
@@ -55,6 +68,19 @@ type SessionGeneration = {
   retryFailures: number;
   restoring: boolean;
   seq: number;
+  away: boolean;
+  ownershipEpoch: number;
+  ownershipWatcher: FSWatcher | null;
+  ownershipObserverFailures: number;
+  ownershipObserverRecoveryTimer: ReturnType<typeof setTimeout> | null;
+  ownershipObserverStabilityTimer: ReturnType<typeof setTimeout> | null;
+  reconcileRequested: boolean;
+  reconcileRunning: boolean;
+};
+
+type OwnershipRequest = {
+  mode: "away" | "normal";
+  token: string;
 };
 
 function refreshWatchToolShell(
@@ -85,10 +111,14 @@ const state = process.env.FM_STATE_OVERRIDE || `${fmHome}/state`;
 const config = process.env.FM_CONFIG_OVERRIDE || `${fmHome}/config`;
 const armScript = `${fmRoot}/bin/fm-watch-arm.sh`;
 const marker = `${state}/.pi-watch-extension-loaded`;
+const awayFlag = `${state}/.afk`;
+const ownershipRequestPath = `${state}/.pi-watch-ownership-request`;
+const ownershipAckPath = `${state}/.pi-watch-ownership-ack`;
 const extensionVersion = `sha256:${createHash("sha256").update(readFileSync(extensionFile)).digest("hex")}`;
 const retryBaseMs = positiveInteger("FM_WATCH_REARM_RETRY_BASE_MS", 250);
 const retryMaxMs = positiveInteger("FM_WATCH_REARM_RETRY_MAX_MS", 4000);
 const retryLimit = positiveInteger("FM_WATCH_REARM_RETRY_LIMIT", 5);
+const ownershipObserverStableMs = positiveInteger("FM_WATCH_OWNERSHIP_OBSERVER_STABLE_MS", 30000);
 // 35s on Windows so the budget stays above arm's MSYS confirm default (30s in
 // bin/fm-watch-arm.sh): a slow but successful Git Bash cold start must not be
 // SIGTERMed mid-confirmation. Conditioned on win32 so other platforms keep 12s.
@@ -99,10 +129,13 @@ const armReadyTimeoutMs = positiveInteger(
 const armRetireTimeoutMs = positiveInteger("FM_WATCH_ARM_RETIRE_TIMEOUT_MS", 1000);
 const repairOnlyHint = "call fm_watch_arm_pi again only after a later notification says the cycle is missing, failed, or unhealthy";
 const shuttingDownMessage = "watcher: not armed - Pi session is shutting down";
+const awayModeMessage = "watcher: unchanged - away mode owns supervision; fm_watch_arm_pi will not launch or repair while state/.afk exists";
+const returnTransitionMessage = "watcher: unchanged - Pi extension is restoring normal supervision after away mode; no manual re-arm is needed";
 
 let nextGenerationId = 0;
 let activeGeneration: SessionGeneration | null = null;
 let cleanupRegistered = false;
+let atomicWriteSequence = 0;
 const armReadiness = new WeakMap<ChildProcess, Promise<boolean>>();
 const armClose = new WeakMap<ChildProcess, Promise<void>>();
 
@@ -144,10 +177,65 @@ function lockOwnership(): LockOwnership {
   return pidAlive(lockPid) ? "other" : "missing";
 }
 
+function processIdentity(): string {
+  const result = spawnSync(
+    "bash",
+    ["-c", '. "$1"; fm_pid_identity "$2"', "_", `${fmRoot}/bin/fm-wake-lib.sh`, String(process.pid)],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        FM_HOME: fmHome,
+        FM_ROOT_OVERRIDE: fmRoot,
+        FM_STATE_OVERRIDE: state,
+      },
+    },
+  );
+  if (result.status !== 0) return "";
+  return result.stdout.trim();
+}
+
+function writeAtomic(path: string, content: string): void {
+  mkdirSync(state, { recursive: true });
+  const pending = `${path}.pending.${process.pid}.${++atomicWriteSequence}`;
+  try {
+    writeFileSync(pending, content);
+    renameSync(pending, path);
+  } finally {
+    rmSync(pending, { force: true });
+  }
+}
+
 function markLoaded(): void {
   if (lockOwnership() === "other") return;
-  mkdirSync(state, { recursive: true });
-  writeFileSync(marker, `${extensionVersion}\n${process.pid}\n`);
+  const identity = processIdentity();
+  const generation = activeGeneration?.id ?? 0;
+  const identityLine = identity ? `identity:${identity}` : "identity:unavailable";
+  writeAtomic(marker, `${extensionVersion}\n${process.pid}\n${identityLine}\ngeneration:${generation}\n`);
+}
+
+function awayModeActive(): boolean {
+  return existsSync(awayFlag);
+}
+
+function ownershipRequest(owner: SessionGeneration): OwnershipRequest | null {
+  let raw = "";
+  try {
+    raw = readFileSync(ownershipRequestPath, "utf8").trim();
+  } catch {
+    return null;
+  }
+  const [schema, mode, token, pid, generation, ...extra] = raw.split("\t");
+  if (schema !== "v1" || (mode !== "away" && mode !== "normal") || !token || extra.length > 0) return null;
+  if (pid !== String(process.pid) || generation !== String(owner.id)) return null;
+  return { mode, token };
+}
+
+function acknowledgeOwnership(owner: SessionGeneration, request: OwnershipRequest): void {
+  writeAtomic(
+    ownershipAckPath,
+    `v1\t${request.mode}\t${request.token}\t${process.pid}\t${owner.id}\n`,
+  );
 }
 
 function actionableLine(output: string): string {
@@ -195,6 +283,14 @@ function createGeneration(): SessionGeneration {
     retryFailures: 0,
     restoring: false,
     seq: 0,
+    away: false,
+    ownershipEpoch: 0,
+    ownershipWatcher: null,
+    ownershipObserverFailures: 0,
+    ownershipObserverRecoveryTimer: null,
+    ownershipObserverStabilityTimer: null,
+    reconcileRequested: false,
+    reconcileRunning: false,
   };
 }
 
@@ -206,8 +302,22 @@ function generationIsLive(generation: SessionGeneration): boolean {
   return activeGeneration === generation && !generation.stopping;
 }
 
+function generationCanArm(generation: SessionGeneration, ownershipEpoch = generation.ownershipEpoch): boolean {
+  return generationIsLive(generation)
+    && generation.ownershipEpoch === ownershipEpoch
+    && !generation.away
+    && !awayModeActive();
+}
+
 function stopGeneration(generation: SessionGeneration): void {
   generation.stopping = true;
+  generation.ownershipWatcher?.close();
+  generation.ownershipWatcher = null;
+  if (generation.ownershipObserverRecoveryTimer) clearTimeout(generation.ownershipObserverRecoveryTimer);
+  generation.ownershipObserverRecoveryTimer = null;
+  if (generation.ownershipObserverStabilityTimer) clearTimeout(generation.ownershipObserverStabilityTimer);
+  generation.ownershipObserverStabilityTimer = null;
+  generation.reconcileRequested = false;
   if (generation.retryTimer) clearTimeout(generation.retryTimer);
   generation.retryTimer = null;
   if (generation.child) generation.child.kill("SIGTERM");
@@ -244,8 +354,12 @@ export default function (pi: ExtensionAPI) {
     !calmPresentation.stockExportRendering &&
     !calmTranscriptClassIsVisible(itemClass);
 
-  async function sendWake(owner: SessionGeneration, message: string): Promise<void> {
+  async function sendWake(owner: SessionGeneration, message: string, options: { forceDeliver?: boolean } = {}): Promise<void> {
     if (!generationIsLive(owner)) return;
+    if (!options.forceDeliver && (awayModeActive() || owner.away)) {
+      queueOwnershipReconcile(owner);
+      return;
+    }
     const content = encodeFirstmateOperationalInput(
       "watcher",
       `FIRSTMATE WATCHER WAKE: ${message}\n\nRun bin/fm-wake-drain.sh first and handle the queued wake. Watcher continuity is extension-owned.`,
@@ -253,8 +367,8 @@ export default function (pi: ExtensionAPI) {
     await pi.sendUserMessage(content, { deliverAs: "followUp" });
   }
 
-  function surfaceFailure(owner: SessionGeneration, message: string): void {
-    void sendWake(owner, message).catch(() => {
+  function surfaceFailure(owner: SessionGeneration, message: string, options?: { forceDeliver?: boolean }): void {
+    void sendWake(owner, message, options).catch(() => {
       // Pi owns delivery errors; continuity restoration never waits on prompting.
     });
   }
@@ -298,10 +412,14 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
-  async function restoreAfterActionableClose(owner: SessionGeneration, predecessorArmPid: string): Promise<string> {
+  async function restoreAfterActionableClose(
+    owner: SessionGeneration,
+    predecessorArmPid: string,
+    ownershipEpoch = owner.ownershipEpoch,
+  ): Promise<string> {
     let failure = "";
     for (let attempt = 0; attempt <= retryLimit; attempt += 1) {
-      if (!generationIsLive(owner)) return "";
+      if (!generationCanArm(owner, ownershipEpoch)) return "";
       const replacement = startArm(owner, predecessorArmPid);
       const successorChild = owner.child;
       if (replacement.ok && successorChild && await waitForReadiness(successorChild)) return "";
@@ -324,6 +442,10 @@ export default function (pi: ExtensionAPI) {
 
   function scheduleRetry(owner: SessionGeneration, message: string, predecessorArmPid: string): void {
     if (!generationIsLive(owner) || owner.child || owner.retryTimer) return;
+    if (!generationCanArm(owner)) {
+      queueOwnershipReconcile(owner);
+      return;
+    }
     const ownership = lockOwnership();
     if (ownership !== "owned") {
       surfaceFailure(owner, `watcher: FAILED - Pi extension cannot restore continuity because this session no longer owns the lock\n${message}`);
@@ -334,9 +456,13 @@ export default function (pi: ExtensionAPI) {
       surfaceFailure(owner, `watcher: FAILED - Pi extension could not restore watcher continuity after ${retryLimit} retries\n${message}`);
       return;
     }
+    const retryEpoch = owner.ownershipEpoch;
     const timer = setTimeout(() => {
       if (owner.retryTimer === timer) owner.retryTimer = null;
-      if (!generationIsLive(owner)) return;
+      if (!generationCanArm(owner, retryEpoch)) {
+        queueOwnershipReconcile(owner);
+        return;
+      }
       const result = startArm(owner, predecessorArmPid);
       if (!result.ok) {
         surfaceFailure(owner, `watcher: FAILED - Pi extension could not launch a continuity retry\n${result.message}`);
@@ -348,6 +474,14 @@ export default function (pi: ExtensionAPI) {
 
   function startArm(owner: SessionGeneration, predecessorArmPid = ""): ArmResult {
     if (!generationIsLive(owner)) return { ok: false, message: shuttingDownMessage };
+    if (awayModeActive()) {
+      queueOwnershipReconcile(owner);
+      return { ok: true, message: awayModeMessage };
+    }
+    if (owner.away) {
+      queueOwnershipReconcile(owner);
+      return { ok: true, message: returnTransitionMessage };
+    }
     const ownership = lockOwnership();
     if (ownership === "other") return { ok: false, message: "watcher: read-only - session lock is held by another firstmate session" };
     if (ownership === "missing") {
@@ -426,15 +560,20 @@ export default function (pi: ExtensionAPI) {
       settleReadiness(false);
       releaseChild();
       if (!generationIsLive(owner)) return;
+      if (awayModeActive() || owner.away) {
+        queueOwnershipReconcile(owner);
+        return;
+      }
       const classification = classifyClose(stdout, stderr, code, signal);
       const predecessor = String(armChild.pid ?? "");
       if (classification.kind === "actionable") {
         owner.retryFailures = 0;
         owner.restoring = true;
+        const restorationEpoch = owner.ownershipEpoch;
         void (async () => {
-          const failure = await restoreAfterActionableClose(owner, predecessor);
-          if (generationIsLive(owner)) owner.restoring = false;
-          if (!generationIsLive(owner)) return;
+          const failure = await restoreAfterActionableClose(owner, predecessor, restorationEpoch);
+          if (generationIsLive(owner) && owner.ownershipEpoch === restorationEpoch) owner.restoring = false;
+          if (!generationCanArm(owner, restorationEpoch)) return;
           const message = failure ? `${classification.message}\n\n${failure}` : classification.message;
           await sendWake(owner, message);
         })().catch(() => {
@@ -451,6 +590,10 @@ export default function (pi: ExtensionAPI) {
       settleReadiness(false);
       releaseChild();
       if (!generationIsLive(owner)) return;
+      if (awayModeActive() || owner.away) {
+        queueOwnershipReconcile(owner);
+        return;
+      }
       if (owner.restoring) return;
       scheduleRetry(owner, `watcher: FAILED - Pi extension arm child ${id} failed: ${error.message}`, String(armChild.pid ?? ""));
     });
@@ -460,17 +603,144 @@ export default function (pi: ExtensionAPI) {
     };
   }
 
+  async function reconcileOwnership(owner: SessionGeneration): Promise<void> {
+    if (!generationIsLive(owner)) return;
+    const request = ownershipRequest(owner);
+    if (awayModeActive()) {
+      if (!owner.away) {
+        owner.away = true;
+        owner.ownershipEpoch += 1;
+        owner.restoring = false;
+      }
+      if (owner.retryTimer) clearTimeout(owner.retryTimer);
+      owner.retryTimer = null;
+      const armChild = owner.child;
+      if (armChild && !(await retireArm(armChild))) return;
+      if (!generationIsLive(owner) || !awayModeActive() || owner.child) return;
+      const currentRequest = ownershipRequest(owner);
+      if (currentRequest?.mode === "away") acknowledgeOwnership(owner, currentRequest);
+      return;
+    }
+
+    if (!owner.away) {
+      if (request?.mode !== "normal") return;
+      if (owner.child) {
+        if (await waitForReadiness(owner.child)) acknowledgeOwnership(owner, request);
+        return;
+      }
+      if (owner.retryTimer || owner.restoring) return;
+    }
+    owner.away = false;
+    owner.ownershipEpoch += 1;
+    owner.retryFailures = 0;
+    owner.restoring = true;
+    const resumeEpoch = owner.ownershipEpoch;
+    const failure = await restoreAfterActionableClose(owner, "", resumeEpoch);
+    if (!generationIsLive(owner) || owner.ownershipEpoch !== resumeEpoch) return;
+    owner.restoring = false;
+    if (failure) {
+      surfaceFailure(owner, failure);
+      return;
+    }
+    const currentRequest = ownershipRequest(owner);
+    if (currentRequest?.mode === "normal" && request?.token === currentRequest.token) {
+      acknowledgeOwnership(owner, currentRequest);
+    }
+  }
+
+  function queueOwnershipReconcile(owner: SessionGeneration): void {
+    if (!generationIsLive(owner)) return;
+    owner.reconcileRequested = true;
+    if (owner.reconcileRunning) return;
+    owner.reconcileRunning = true;
+    void (async () => {
+      while (generationIsLive(owner) && owner.reconcileRequested) {
+        owner.reconcileRequested = false;
+        await reconcileOwnership(owner);
+      }
+    })().catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      surfaceFailure(owner, `watcher: FAILED - Pi extension could not reconcile away-mode ownership: ${message}`);
+    }).finally(() => {
+      owner.reconcileRunning = false;
+      if (generationIsLive(owner) && owner.reconcileRequested) queueOwnershipReconcile(owner);
+    });
+  }
+
+  function scheduleOwnershipObserverRecovery(owner: SessionGeneration, message: string): void {
+    if (!generationIsLive(owner) || owner.ownershipObserverRecoveryTimer) return;
+    owner.ownershipObserverFailures += 1;
+    if (owner.ownershipObserverFailures > retryLimit) {
+      surfaceFailure(
+        owner,
+        `${message}\nwatcher: FAILED - Pi extension could not restore away-mode ownership observation after ${retryLimit} retries; away entry or return will not resume automatically until a fresh session starts`,
+        { forceDeliver: true },
+      );
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (owner.ownershipObserverRecoveryTimer === timer) owner.ownershipObserverRecoveryTimer = null;
+      startOwnershipObserver(owner);
+    }, retryDelay(owner.ownershipObserverFailures));
+    timer.unref();
+    owner.ownershipObserverRecoveryTimer = timer;
+  }
+
+  function clearOwnershipObserverStabilityTimer(owner: SessionGeneration): void {
+    if (owner.ownershipObserverStabilityTimer) clearTimeout(owner.ownershipObserverStabilityTimer);
+    owner.ownershipObserverStabilityTimer = null;
+  }
+
+  function startOwnershipObserver(owner: SessionGeneration): void {
+    if (!generationIsLive(owner)) return;
+    owner.ownershipWatcher?.close();
+    owner.ownershipWatcher = null;
+    if (owner.ownershipObserverRecoveryTimer) clearTimeout(owner.ownershipObserverRecoveryTimer);
+    owner.ownershipObserverRecoveryTimer = null;
+    clearOwnershipObserverStabilityTimer(owner);
+    mkdirSync(state, { recursive: true });
+    try {
+      const observer = watch(state, { persistent: false }, (_event, filename) => {
+        const name = filename ? String(filename) : "";
+        if (!name || name === ".afk" || name === ".pi-watch-ownership-request") {
+          queueOwnershipReconcile(owner);
+        }
+      });
+      observer.on("error", (error) => {
+        if (owner.ownershipWatcher === observer) owner.ownershipWatcher = null;
+        clearOwnershipObserverStabilityTimer(owner);
+        observer.close();
+        if (!generationIsLive(owner)) return;
+        scheduleOwnershipObserverRecovery(owner, `watcher: FAILED - Pi extension lost away-mode ownership observation: ${error.message}`);
+      });
+      owner.ownershipWatcher = observer;
+      if (owner.ownershipObserverFailures > 0) {
+        const stabilityTimer = setTimeout(() => {
+          if (owner.ownershipObserverStabilityTimer === stabilityTimer) owner.ownershipObserverStabilityTimer = null;
+          if (generationIsLive(owner) && owner.ownershipWatcher === observer) owner.ownershipObserverFailures = 0;
+        }, ownershipObserverStableMs);
+        stabilityTimer.unref();
+        owner.ownershipObserverStabilityTimer = stabilityTimer;
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      scheduleOwnershipObserverRecovery(owner, `watcher: FAILED - Pi extension could not observe away-mode ownership: ${message}`);
+    }
+    queueOwnershipReconcile(owner);
+  }
+
   pi.on?.("session_start", () => {
     if (generation.stopping) generation = createGeneration();
     activateGeneration(generation);
     markLoaded();
+    startOwnershipObserver(generation);
   });
   pi.on?.("session_shutdown", () => {
     stopGeneration(generation);
   });
 
   pi.registerCommand?.("fm-watch-arm-pi", {
-    description: "Arm firstmate watcher supervision through the Pi extension instead of foreground bash.",
+    description: "Arm firstmate watcher supervision through the Pi extension instead of foreground bash; away mode remains daemon-owned.",
     handler: async (_args, ctx) => {
       const result = startArm(generation);
       ctx.ui.notify(result.message, result.ok ? "info" : "warning");
@@ -480,10 +750,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool?.({
     name: "fm_watch_arm_pi",
     label: "Arm firstmate watcher",
-    description: "Start the first required Pi watcher cycle, or repair one only after a notification says the cycle is missing, failed, or unhealthy. Do not call after ordinary work or ordinary notifications; the Pi extension re-arms automatically. Never run bin/fm-watch-arm.sh through bash.",
-    promptSnippet: "Start the first required Pi watcher cycle or repair a cycle reported missing, failed, or unhealthy; ordinary re-arming is automatic.",
+    description: "Start the first required Pi watcher cycle, or repair one only after a notification says the cycle is missing, failed, or unhealthy. While away mode is active this is an idempotent no-op because the away daemon owns supervision. Do not call after ordinary work or ordinary notifications; the Pi extension re-arms automatically. Never run bin/fm-watch-arm.sh through bash.",
+    promptSnippet: "Start the first required Pi watcher cycle or repair a cycle reported missing, failed, or unhealthy; away mode is daemon-owned and ordinary re-arming is automatic.",
     promptGuidelines: [
-      "Call fm_watch_arm_pi only for the first required cycle or after a notification says the cycle is missing, failed, or unhealthy. Do not call it after ordinary work, turn completion, or ordinary signal, stale, check, or heartbeat handling because the Pi extension owns re-arming. Never run bin/fm-watch-arm.sh through bash.",
+      "Call fm_watch_arm_pi only for the first required cycle or after a notification says the cycle is missing, failed, or unhealthy. While state/.afk exists the call is a no-op because the away daemon owns supervision. Do not call it after ordinary work, turn completion, or ordinary signal, stale, check, or heartbeat handling because the Pi extension owns re-arming outside away mode. Never run bin/fm-watch-arm.sh through bash.",
     ],
     parameters: Type.Object({}),
     renderShell: "self",

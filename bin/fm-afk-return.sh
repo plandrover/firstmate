@@ -18,8 +18,10 @@
 # so a crash between stopping, draining, and blocker handling fails closed. It
 # retains the drained wake, buffered-escalation, and wedge-marker evidence until
 # every live open blocker is closed and `check` succeeds. Repeated begin/check
-# calls are idempotent. `guard` never mutates state and is suitable for ordinary
-# read entrypoints such as fm-bearings-snapshot.sh.
+# calls are idempotent. The delegated fm-afk-launch.sh stop owns any Pi watcher-
+# owner return handshake before this script reports catch-up clear. `guard` never
+# mutates state and is suitable for ordinary read entrypoints such as
+# fm-bearings-snapshot.sh.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

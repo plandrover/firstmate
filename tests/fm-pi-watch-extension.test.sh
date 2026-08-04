@@ -25,7 +25,8 @@ install_pi_watch_extension_fixture() {
   cp "$ROOT/.pi/extensions/lib/fm-pi-session-scope.ts" "$repo/.pi/extensions/lib/fm-pi-session-scope.ts"
   mkdir -p "$repo/bin"
   cp "$ROOT/bin/fm-operational-input.sh" "$repo/bin/fm-operational-input.sh"
-  chmod +x "$repo/bin/fm-operational-input.sh"
+  cp "$ROOT/bin/fm-wake-lib.sh" "$repo/bin/fm-wake-lib.sh"
+  chmod +x "$repo/bin/fm-operational-input.sh" "$repo/bin/fm-wake-lib.sh"
   cat > "$repo/node_modules/@earendil-works/pi-coding-agent/package.json" <<'JSON'
 {"name":"@earendil-works/pi-coding-agent","type":"module","exports":"./index.js"}
 JSON
@@ -56,6 +57,41 @@ export const Type = {
   Object(properties) {
     return { type: "object", properties, additionalProperties: false };
   },
+};
+JS
+}
+
+# A --require preload that makes chosen calls to node:fs's watch() fail
+# asynchronously after a chosen delay, so tests can drive the ownership
+# observer's bounded recovery and stability-reset paths without depending on
+# a platform-specific native fs.watch failure. FM_TEST_WATCH_ERROR_DELAYS is a
+# comma-separated "callNumber:delayMs" list (1-indexed call order); every call
+# is appended to FM_TEST_WATCH_CALL_LOG.
+write_pi_watch_observer_error_preload() {
+  local path=$1
+  cat > "$path" <<'JS'
+const fs = require("node:fs");
+const realWatch = fs.watch;
+let calls = 0;
+const errorDelays = new Map(
+  (process.env.FM_TEST_WATCH_ERROR_DELAYS || "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => entry.split(":").map(Number)),
+);
+fs.watch = function patchedWatch(...args) {
+  calls += 1;
+  const count = calls;
+  fs.appendFileSync(process.env.FM_TEST_WATCH_CALL_LOG, `${count}\n`);
+  const watcher = realWatch.apply(fs, args);
+  if (errorDelays.has(count)) {
+    setTimeout(() => {
+      watcher.emit("error", new Error(`forced test watch error ${count}`));
+      watcher.close();
+    }, errorDelays.get(count));
+  }
+  return watcher;
 };
 JS
 }
@@ -263,6 +299,114 @@ EOF
   pass "Pi redundant tool call returns ownership guidance and spawns no second child"
 }
 
+test_pi_away_mode_retires_arm_and_resumes_once() {
+  local repo home plugin log out status
+  repo="$TMP_ROOT/pi-away-transition-root"
+  home="$TMP_ROOT/pi-away-transition-home"
+  log="$TMP_ROOT/pi-away-transition.log"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_pi_watch_extension_fixture "$repo"
+  plugin="$repo/.pi/extensions/fm-primary-pi-watch.ts"
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'arm=%s\n' "$$" >> "${FM_ARM_LOG:?}"
+printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+trap 'exit 0' TERM INT
+while :; do sleep 0.02; done
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  out=$(PLUGIN="$plugin" LAUNCH="$ROOT/bin/fm-afk-launch.sh" FIRSTMATE_ROOT="$ROOT" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$log" node --input-type=module 2>&1 <<'EOF'
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const handlers = new Map();
+let tool = null;
+const pi = {
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
+  registerCommand() {},
+  registerTool(candidate) {
+    if (candidate.name === "fm_watch_arm_pi") tool = candidate;
+  },
+  sendUserMessage: async () => {},
+};
+const rows = () => existsSync(process.env.FM_ARM_LOG)
+  ? readFileSync(process.env.FM_ARM_LOG, "utf8").trim().split("\n").filter(Boolean)
+  : [];
+const pidAlive = (pid) => {
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+async function waitFor(predicate, message) {
+  for (let i = 0; i < 500; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(message);
+}
+async function runLifecycle(mode) {
+  return new Promise((resolve) => {
+    const child = spawn(process.env.LAUNCH, [mode], {
+      env: {
+        ...process.env,
+        FM_HOME: process.env.FM_HOME,
+        FM_STATE_OVERRIDE: `${process.env.FM_HOME}/state`,
+        FM_ROOT_OVERRIDE: process.env.FIRSTMATE_ROOT,
+        FM_AFK_PI_HANDOFF_ATTEMPTS: "200",
+        FM_AFK_PI_HANDOFF_POLL: "0.01",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk.toString(); });
+    child.stderr.on("data", (chunk) => { output += chunk.toString(); });
+    child.on("close", (code) => resolve({ code, output }));
+  });
+}
+
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, {});
+await tool.execute("initial-arm", {}, undefined, undefined, {});
+await waitFor(() => rows().length === 1, "initial extension arm did not start");
+const firstPid = rows()[0].split("=")[1];
+
+const entered = await runLifecycle("start-native");
+if (entered.code !== 0) throw new Error(`away lifecycle entry failed: ${entered.output}`);
+await waitFor(() => !pidAlive(firstPid), "extension arm survived the away transition");
+if (!existsSync(`${process.env.FM_HOME}/state/.afk`)) throw new Error("away lifecycle did not retain its flag");
+const away = await tool.execute("away-noop", {}, undefined, undefined, {});
+if (away.details?.ok !== true || !away.content[0]?.text.includes("away mode owns supervision")) {
+  throw new Error(`away tool result was not a truthful no-op: ${JSON.stringify(away)}`);
+}
+await new Promise((resolve) => setTimeout(resolve, 80));
+if (rows().length !== 1) throw new Error(`away mode launched another extension arm: ${rows().join(" | ")}`);
+
+const returned = await runLifecycle("stop");
+if (returned.code !== 0) throw new Error(`away lifecycle return failed: ${returned.output}`);
+await waitFor(() => rows().length === 2, "normal extension supervision did not resume after return");
+if (existsSync(`${process.env.FM_HOME}/state/.afk`)) throw new Error("away lifecycle return retained its flag");
+const secondPid = rows()[1].split("=")[1];
+if (!pidAlive(secondPid)) throw new Error("resumed extension arm was not alive");
+await new Promise((resolve) => setTimeout(resolve, 100));
+if (rows().length !== 2) throw new Error(`return launched more than one arm: ${rows().join(" | ")}`);
+await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, {});
+await waitFor(() => !pidAlive(secondPid), "resumed arm survived session shutdown");
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "Pi away transition must retire the extension arm and resume exactly once on return"
+  [ -z "$out" ] || fail "Pi away-transition test printed output: $out"
+  pass "Pi away transition retires its arm, makes repair a no-op, and resumes once"
+}
+
 test_pi_scheduled_retry_call_is_owned_noop() {
   local repo home plugin log out status
   repo="$TMP_ROOT/pi-scheduled-retry-root"
@@ -277,13 +421,16 @@ printf 'arm\n' >> "${FM_ARM_LOG:?}"
 exit 0
 SH
   chmod +x "$repo/bin/fm-watch-arm.sh"
-  out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$log" FM_WATCH_REARM_RETRY_BASE_MS=10000 FM_WATCH_REARM_RETRY_MAX_MS=10000 node --input-type=module 2>&1 <<'EOF'
+  out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$log" FM_WATCH_REARM_RETRY_BASE_MS=100 FM_WATCH_REARM_RETRY_MAX_MS=100 node --input-type=module 2>&1 <<'EOF'
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 let tool = null;
+const handlers = new Map();
 const pi = {
-  on() {},
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
   registerCommand() {},
   registerTool(candidate) {
     if (candidate.name === "fm_watch_arm_pi") tool = candidate;
@@ -293,6 +440,7 @@ const pi = {
 writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
 const mod = await import(pathToFileURL(process.env.PLUGIN).href);
 mod.default(pi);
+await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, {});
 await tool.execute("tool-call-first", {}, undefined, undefined, {});
 let redundant = null;
 for (let i = 0; i < 100; i += 1) {
@@ -309,15 +457,21 @@ if (/^watcher: healthy\b/.test(redundant.content[0]?.text)) {
 if (!redundant.content[0]?.text.includes("only after a later notification says the cycle is missing, failed, or unhealthy")) {
   throw new Error(`scheduled retry call omitted the repair-only condition: ${redundant.content[0]?.text}`);
 }
-await new Promise((resolve) => setTimeout(resolve, 100));
+writeFileSync(`${process.env.FM_HOME}/state/.afk`, "scheduled-retry-away\n");
+const away = await tool.execute("tool-call-away", {}, undefined, undefined, {});
+if (!away.content[0]?.text.includes("away mode owns supervision")) {
+  throw new Error(`away call did not report daemon ownership: ${away.content[0]?.text}`);
+}
+await new Promise((resolve) => setTimeout(resolve, 250));
 const rows = readFileSync(process.env.FM_ARM_LOG, "utf8").trim().split("\n");
-if (rows.length !== 1) throw new Error(`scheduled retry call spawned ${rows.length} arm children`);
+if (rows.length !== 1) throw new Error(`away transition allowed ${rows.length - 1} scheduled retries`);
+await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, {});
 EOF
 )
   status=$?
   expect_code 0 "$status" "Pi scheduled-retry call must not duplicate the extension-owned retry"
   [ -z "$out" ] || fail "Pi scheduled-retry test printed output: $out"
-  pass "Pi scheduled retry remains extension-owned after another tool call"
+  pass "Pi away transition cancels the extension's scheduled retry"
 }
 
 test_pi_actionable_close_starts_single_successor_before_delivery() {
@@ -1175,6 +1329,209 @@ EOF
     fail "Pi arm child $pid survived process-exit cleanup"
   fi
   pass "Pi process-exit cleanup stops the attached arm child"
+}
+
+test_pi_ownership_observer_recovers_and_reconciles() {
+  local repo home plugin preload calls_log out status
+  repo="$TMP_ROOT/pi-observer-recovery-root"
+  home="$TMP_ROOT/pi-observer-recovery-home"
+  preload="$TMP_ROOT/pi-observer-recovery-preload.cjs"
+  calls_log="$TMP_ROOT/pi-observer-recovery-calls.log"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_pi_watch_extension_fixture "$repo"
+  plugin="$repo/.pi/extensions/fm-primary-pi-watch.ts"
+  : > "$repo/bin/fm-watch-arm.sh"
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  write_pi_watch_observer_error_preload "$preload"
+  out=$(FM_TEST_WATCH_ERROR_DELAYS="1:5" FM_TEST_WATCH_CALL_LOG="$calls_log" PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_WATCH_REARM_RETRY_BASE_MS=80 FM_WATCH_REARM_RETRY_MAX_MS=80 FM_WATCH_REARM_RETRY_LIMIT=2 node --require "$preload" --input-type=module 2>&1 <<'EOF'
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const handlers = new Map();
+const prompts = [];
+const pi = {
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
+  registerCommand() {},
+  registerTool() {},
+  sendUserMessage: async (message) => {
+    prompts.push(message);
+  },
+};
+const calls = () => existsSync(process.env.FM_TEST_WATCH_CALL_LOG)
+  ? readFileSync(process.env.FM_TEST_WATCH_CALL_LOG, "utf8").trim().split("\n").filter(Boolean)
+  : [];
+async function waitFor(predicate, message, attempts = 300) {
+  for (let i = 0; i < attempts; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(message);
+}
+
+writeFileSync(`${process.env.FM_HOME}/state/.afk`, "away\n");
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, {});
+
+await waitFor(() => calls().length === 1, "initial observer watch() call");
+// Give the synthetic error (fired 5ms after creation) time to close the
+// first observer before the request file is written, so nothing but the
+// post-recovery reconcile can discover it.
+await new Promise((resolve) => setTimeout(resolve, 40));
+const requestPath = `${process.env.FM_HOME}/state/.pi-watch-ownership-request`;
+writeFileSync(requestPath, `v1\taway\ttest-token-1\t${process.pid}\t1\n`);
+
+await waitFor(() => calls().length === 2, "recovered observer watch() call");
+const ackPath = `${process.env.FM_HOME}/state/.pi-watch-ownership-ack`;
+await waitFor(() => existsSync(ackPath), "ownership ack after observer recovery");
+const ack = readFileSync(ackPath, "utf8").trim();
+if (ack !== `v1\taway\ttest-token-1\t${process.pid}\t1`) {
+  throw new Error(`unexpected ack after recovery: ${ack}`);
+}
+
+await new Promise((resolve) => setTimeout(resolve, 150));
+if (calls().length !== 2) throw new Error(`recovered observer retried again after success: ${calls().length} calls`);
+if (prompts.length !== 0) throw new Error(`bounded recovery surfaced an unexpected diagnostic: ${prompts.join(" | ")}`);
+await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, {});
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "Pi ownership observer must recover from one fs.watch error and reconcile immediately"
+  [ -z "$out" ] || fail "Pi observer-recovery test printed output: $out"
+  pass "Pi ownership observer recovers from a transient fs.watch error and reconciles once healthy"
+}
+
+test_pi_ownership_observer_bounds_recovery_and_notifies_during_away() {
+  local repo home plugin preload calls_log out status
+  repo="$TMP_ROOT/pi-observer-exhaustion-root"
+  home="$TMP_ROOT/pi-observer-exhaustion-home"
+  preload="$TMP_ROOT/pi-observer-exhaustion-preload.cjs"
+  calls_log="$TMP_ROOT/pi-observer-exhaustion-calls.log"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_pi_watch_extension_fixture "$repo"
+  plugin="$repo/.pi/extensions/fm-primary-pi-watch.ts"
+  : > "$repo/bin/fm-watch-arm.sh"
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  write_pi_watch_observer_error_preload "$preload"
+  out=$(FM_TEST_WATCH_ERROR_DELAYS="1:5,2:5,3:5" FM_TEST_WATCH_CALL_LOG="$calls_log" PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_WATCH_REARM_RETRY_BASE_MS=5 FM_WATCH_REARM_RETRY_MAX_MS=10 FM_WATCH_REARM_RETRY_LIMIT=2 node --require "$preload" --input-type=module 2>&1 <<'EOF'
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const handlers = new Map();
+const prompts = [];
+const pi = {
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
+  registerCommand() {},
+  registerTool() {},
+  sendUserMessage: async (message) => {
+    prompts.push(message);
+  },
+};
+const calls = () => existsSync(process.env.FM_TEST_WATCH_CALL_LOG)
+  ? readFileSync(process.env.FM_TEST_WATCH_CALL_LOG, "utf8").trim().split("\n").filter(Boolean)
+  : [];
+async function waitFor(predicate, message, attempts = 500) {
+  for (let i = 0; i < attempts; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(message);
+}
+
+writeFileSync(`${process.env.FM_HOME}/state/.afk`, "away\n");
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, {});
+
+await waitFor(() => prompts.length >= 1, "exhausted-observer diagnostic");
+if (calls().length !== 3) throw new Error(`expected 3 watch() attempts (initial + 2 retries), got ${calls().length}`);
+if (!prompts[0].includes("could not restore away-mode ownership observation after 2 retries")) {
+  throw new Error(`missing bounded-exhaustion diagnostic: ${prompts[0]}`);
+}
+if (!prompts[0].includes("FIRSTMATE WATCHER WAKE")) {
+  throw new Error(`exhausted observer recovery was not force-delivered despite away mode: ${prompts[0]}`);
+}
+
+await new Promise((resolve) => setTimeout(resolve, 150));
+if (calls().length !== 3) throw new Error(`observer recovery retried past its bound: ${calls().length} calls`);
+if (prompts.length !== 1) throw new Error(`observer exhaustion delivered more than one diagnostic: ${prompts.length}`);
+await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, {});
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "Pi ownership observer recovery must stop after its retry bound and still notify during away mode"
+  [ -z "$out" ] || fail "Pi observer-exhaustion test printed output: $out"
+  pass "Pi ownership observer recovery bounds retries and force-delivers a diagnostic even while away"
+}
+
+test_pi_ownership_observer_renews_budget_after_stable_recovery() {
+  local repo home plugin preload calls_log out status
+  repo="$TMP_ROOT/pi-observer-stability-root"
+  home="$TMP_ROOT/pi-observer-stability-home"
+  preload="$TMP_ROOT/pi-observer-stability-preload.cjs"
+  calls_log="$TMP_ROOT/pi-observer-stability-calls.log"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_pi_watch_extension_fixture "$repo"
+  plugin="$repo/.pi/extensions/fm-primary-pi-watch.ts"
+  : > "$repo/bin/fm-watch-arm.sh"
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  write_pi_watch_observer_error_preload "$preload"
+  # With FM_WATCH_REARM_RETRY_LIMIT=1, two failure *episodes* must not exhaust
+  # the bound if a genuinely stable recovery separates them: call 1 fails
+  # quickly and recovers as call 2; call 2 stays healthy past the stability
+  # window (60ms) before failing itself, which must renew the budget so its
+  # own recovery (call 3) is still attempted rather than surfacing exhaustion.
+  out=$(FM_TEST_WATCH_ERROR_DELAYS="1:5,2:80" FM_TEST_WATCH_CALL_LOG="$calls_log" PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_WATCH_REARM_RETRY_BASE_MS=20 FM_WATCH_REARM_RETRY_MAX_MS=20 FM_WATCH_REARM_RETRY_LIMIT=1 FM_WATCH_OWNERSHIP_OBSERVER_STABLE_MS=60 node --require "$preload" --input-type=module 2>&1 <<'EOF'
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const handlers = new Map();
+const prompts = [];
+const pi = {
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
+  registerCommand() {},
+  registerTool() {},
+  sendUserMessage: async (message) => {
+    prompts.push(message);
+  },
+};
+const calls = () => existsSync(process.env.FM_TEST_WATCH_CALL_LOG)
+  ? readFileSync(process.env.FM_TEST_WATCH_CALL_LOG, "utf8").trim().split("\n").filter(Boolean)
+  : [];
+async function waitFor(predicate, message, attempts = 500) {
+  for (let i = 0; i < attempts; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(message);
+}
+
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, {});
+
+await waitFor(() => calls().length === 3, "third observer attempt after the second, independent failure");
+await new Promise((resolve) => setTimeout(resolve, 150));
+if (calls().length !== 3) throw new Error(`observer recovery retried past its bound: ${calls().length} calls`);
+if (prompts.length !== 0) {
+  throw new Error(`two failures separated by a stable recovery incorrectly exhausted the retry budget: ${prompts.join(" | ")}`);
+}
+await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, {});
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "Pi ownership observer must renew its retry budget after a genuinely stable recovery"
+  [ -z "$out" ] || fail "Pi observer-stability test printed output: $out"
+  pass "Pi ownership observer renews its retry budget after a stable recovery instead of exhausting across independent failures"
 }
 
 test_opencode_plugin_package_boundary_is_explicit_esm() {
@@ -2128,6 +2485,7 @@ EOF
 test_pi_extension_reports_external_healthy_watcher
 test_pi_tool_returns_agent_tool_result
 test_pi_redundant_tool_call_is_owned_noop
+test_pi_away_mode_retires_arm_and_resumes_once
 test_pi_scheduled_retry_call_is_owned_noop
 test_pi_actionable_close_starts_single_successor_before_delivery
 test_pi_hung_successor_falls_back_to_typed_wake
@@ -2140,6 +2498,9 @@ test_pi_arm_distinguishes_session_lock_ownership
 test_pi_session_transition_generation_owner
 test_pi_process_exit_cleanup_listener_lifecycle
 test_pi_process_exit_cleanup_stops_arm_child
+test_pi_ownership_observer_recovers_and_reconciles
+test_pi_ownership_observer_bounds_recovery_and_notifies_during_away
+test_pi_ownership_observer_renews_budget_after_stable_recovery
 test_opencode_plugin_package_boundary_is_explicit_esm
 test_opencode_primary_watch_plugin_uses_effective_state_home
 test_opencode_primary_watch_plugin_sources_effective_config

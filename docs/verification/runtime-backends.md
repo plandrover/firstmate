@@ -337,6 +337,22 @@ FM_AFK_PI_HERDR_E2E=1 HERDR_LAB_HELPER=bin/fm-herdr-lab.sh \
 Observed guarantees: pending composer input refused injection and raised one alert; idle Pi accepted one marked escalation; the return gate refused ordinary work while a live blocker remained; resolving the blocker allowed the return flow.
 The dedicated Herdr daemon workspace topology is covered by `tests/fm-afk-launch.test.sh` and preserves the captain tab's pane count.
 
+The shared tmux and Herdr launch-readiness boundary was reverified on 2026-08-04 with tmux 3.7b and the same guarded Herdr topology test.
+The executable counterfactual used a real `fm-watch.sh` child and proved that a fresh identity-matched watcher must descend from the exact away daemon, while a live stopped watcher produces a stale beacon and the visible `WATCHER DOWN` warning.
+The Pi extension/launcher integration separately proved exact acknowledgement before away launch and one ready normal successor after return.
+
+```text
+ok - Pi handoff: missing exact ack refuses entry and rolls back away state
+ok - daemon readiness: fresh watcher must descend from the away daemon
+ok - daemon readiness: a live lock holder with a stale beacon is rejected
+ok - daemon readiness: stale live holder reproduces the visible WATCHER DOWN symptom
+ok - daemon readiness: a fresh external watcher cannot mask missing away ownership
+ok - herdr e2e: captain tab pane count unchanged after start (no split)
+ok - herdr e2e: daemon workspace removed by exact id on stop
+ok - tmux e2e: daemon launched in a separate detached session
+ok - tmux e2e: daemon session killed by exact id on stop
+```
+
 ## Zellij
 
 The current compatibility floor and latest verification are Zellij 0.44.0 with `jq` on macOS aarch64.

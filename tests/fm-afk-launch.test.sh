@@ -822,6 +822,133 @@ unit_flag_write_failure_aborts() {
   rm -rf "$st"
 }
 
+unit_pi_handoff_timeout_refuses_entry() {
+  local st holder identity out rc
+  st=$(mktemp -d "${TMPDIR:-/tmp}/fm-afk-pi-handoff-timeout.XXXXXX")
+  mkdir -p "$st/state"
+  sleep 30 &
+  holder=$!
+  identity=$(
+    FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" FM_ROOT_OVERRIDE="$ROOT" \
+      bash -c '. "$1"; fm_pid_identity "$2"' _ "$ROOT/bin/fm-wake-lib.sh" "$holder"
+  )
+  printf '%s\n' "$holder" > "$st/state/.lock"
+  printf 'test-version\n%s\nidentity:%s\ngeneration:7\n' \
+    "$holder" "$identity" > "$st/state/.pi-watch-extension-loaded"
+  set +e
+  out=$(FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_AFK_PI_HANDOFF_ATTEMPTS=2 FM_AFK_PI_HANDOFF_POLL=0.01 \
+    "$LAUNCH" start-native 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ] \
+    && printf '%s\n' "$out" | grep -Fq 'refusing to race watcher owners' \
+    && [ ! -e "$st/state/.afk" ] \
+    && [ ! -e "$st/state/.afk-daemon-terminal" ]; then
+    pass "Pi handoff: missing exact ack refuses entry and rolls back away state"
+  else
+    fail "Pi handoff: entry raced an unresponsive extension or retained away state ($out)"
+  fi
+  kill -TERM "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  rm -rf "$st"
+}
+
+unit_daemon_watcher_readiness_rejects_external_and_stale() {
+  local st runner daemon_pid watcher_pid out i external_daemon external_watcher
+  st=$(mktemp -d "${TMPDIR:-/tmp}/fm-afk-watcher-owner.XXXXXX")
+  mkdir -p "$st/state"
+  runner="$st/daemon-runner.sh"
+  cat > "$runner" <<'SH'
+#!/usr/bin/env bash
+set -u
+. "$FM_ROOT_OVERRIDE/bin/fm-wake-lib.sh"
+lock="$FM_STATE_OVERRIDE/.supervise-daemon.lock"
+mkdir -p "$lock"
+printf '%s' "$$" > "$lock/pid"
+fm_pid_identity "$$" > "$lock/pid-identity"
+cleanup() {
+  kill -TERM "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
+  rm -rf "$lock"
+}
+trap cleanup EXIT TERM INT
+"$FM_ROOT_OVERRIDE/bin/fm-watch.sh" >/dev/null 2>&1 &
+watcher=$!
+printf '%s\n' "$watcher" > "$FM_HOME/watcher.pid"
+wait "$watcher"
+SH
+  chmod +x "$runner"
+  FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_POLL=0.1 FM_HEARTBEAT=600 "$runner" &
+  daemon_pid=$!
+  i=0
+  while [ "$i" -lt 200 ]; do
+    [ -s "$st/watcher.pid" ] && [ -e "$st/state/.last-watcher-beat" ] && break
+    sleep 0.02
+    i=$((i + 1))
+  done
+  watcher_pid=$(cat "$st/watcher.pid" 2>/dev/null || true)
+  if FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" FM_ROOT_OVERRIDE="$ROOT" FM_GUARD_GRACE=5 \
+    bash -c '. "$1"; fm_afk_daemon_watcher_ready' _ "$LAUNCH"; then
+    pass "daemon readiness: fresh watcher must descend from the away daemon"
+  else
+    fail "daemon readiness: a fresh daemon-owned watcher was not accepted"
+  fi
+
+  kill -STOP "$watcher_pid" 2>/dev/null || true
+  sleep 2
+  if FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" FM_ROOT_OVERRIDE="$ROOT" FM_GUARD_GRACE=1 \
+    bash -c '. "$1"; ! fm_afk_daemon_watcher_ready' _ "$LAUNCH"; then
+    pass "daemon readiness: a live lock holder with a stale beacon is rejected"
+  else
+    fail "daemon readiness: a stale beacon was accepted from a live watcher pid"
+  fi
+  : > "$st/state/stale-counterfactual.meta"
+  out=$(FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" FM_ROOT_OVERRIDE="$ROOT" FM_GUARD_GRACE=1 \
+    "$ROOT/bin/fm-guard.sh" 2>&1)
+  if printf '%s\n' "$out" | grep -Fq 'WATCHER DOWN'; then
+    pass "daemon readiness: stale live holder reproduces the visible WATCHER DOWN symptom"
+  else
+    fail "daemon readiness: stale live holder did not reproduce the operator warning"
+  fi
+  rm -f "$st/state/stale-counterfactual.meta"
+  kill -CONT "$watcher_pid" 2>/dev/null || true
+  kill -TERM "$daemon_pid" 2>/dev/null || true
+  wait "$daemon_pid" 2>/dev/null || true
+
+  sleep 30 &
+  external_daemon=$!
+  mkdir -p "$st/state/.supervise-daemon.lock"
+  printf '%s' "$external_daemon" > "$st/state/.supervise-daemon.lock/pid"
+  (
+    FM_HOME="$st"
+    FM_STATE_OVERRIDE="$st/state"
+    FM_ROOT_OVERRIDE="$ROOT"
+    . "$ROOT/bin/fm-wake-lib.sh"
+    fm_pid_identity "$external_daemon" > "$st/state/.supervise-daemon.lock/pid-identity"
+  )
+  FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" FM_ROOT_OVERRIDE="$ROOT" \
+    FM_POLL=0.1 FM_HEARTBEAT=600 "$ROOT/bin/fm-watch.sh" >/dev/null 2>&1 &
+  external_watcher=$!
+  i=0
+  while [ "$i" -lt 200 ]; do
+    [ "$(cat "$st/state/.watch.lock/pid" 2>/dev/null || true)" = "$external_watcher" ] && break
+    sleep 0.02
+    i=$((i + 1))
+  done
+  if FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" FM_ROOT_OVERRIDE="$ROOT" FM_GUARD_GRACE=5 \
+    bash -c '. "$1"; ! fm_afk_daemon_watcher_ready' _ "$LAUNCH"; then
+    pass "daemon readiness: a fresh external watcher cannot mask missing away ownership"
+  else
+    fail "daemon readiness: external freshness masked the competing owner"
+  fi
+  kill -TERM "$external_watcher" "$external_daemon" 2>/dev/null || true
+  wait "$external_watcher" 2>/dev/null || true
+  wait "$external_daemon" 2>/dev/null || true
+  rm -rf "$st"
+}
+
 # ---------------------------------------------------------------------------
 # E2E herdr: topology invariant.
 # ---------------------------------------------------------------------------
@@ -951,6 +1078,8 @@ unit_clear_failure_aborts_entry
 unit_confirmed_absence_succeeds
 unit_incomplete_restore_retains_backup
 unit_flag_write_failure_aborts
+unit_pi_handoff_timeout_refuses_entry
+unit_daemon_watcher_readiness_rejects_external_and_stale
 e2e_herdr
 e2e_tmux
 
