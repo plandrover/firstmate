@@ -617,7 +617,7 @@ test_nonterminal_stale_not_working_surfaced() {
 # the pause's own status-file age, so a churny idle pane cannot reset the cadence)
 # for a recheck, so a forgotten pause cannot rot invisibly.
 test_nonterminal_stale_paused_absorbed_then_resurfaced() {
-  local dir state fakebin out drain_out capture_file window key pane_hash sig pid back statusf
+  local dir state fakebin out drain_out capture_file window key pane_hash sig pid back statusf i
   dir=$(make_case nonterminal-stale-paused); state="$dir/state"; fakebin="$dir/fakebin"
   out="$dir/watch.out"; drain_out="$dir/drain.out"; capture_file="$dir/pane.txt"
   window="test:fm-held"
@@ -642,13 +642,30 @@ test_nonterminal_stale_paused_absorbed_then_resurfaced() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  if ! wait_live "$pid" 30; then
+  # The absorb the assertions below read is asynchronous. Wait for the markers it
+  # writes, not for a fixed liveness budget a cold-started watcher can outlast on
+  # a loaded runner: that shape reports "suppressor not advanced" for a cycle that
+  # has not run yet. A watcher that instead exits, or one that never absorbs
+  # within the bounded wait, still fails on the assertions that follow.
+  i=0
+  while [ "$i" -lt 100 ] && is_live_non_zombie "$pid"; do
+    [ -e "$state/.paused-$key" ] \
+      && [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" = "$pane_hash" ] && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if ! is_live_non_zombie "$pid"; then
     reap "$pid"; fail "watcher exited for a fresh declared pause (should absorb): $(cat "$out")"
   fi
-  [ ! -s "$out" ] || fail "fresh paused stale printed a wake reason during absorb"
-  [ ! -s "$state/.wake-queue" ] || fail "fresh paused stale enqueued a wake during absorb"
   [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" = "$pane_hash" ] || fail "stale suppressor not advanced on paused absorb"
   [ -e "$state/.paused-$key" ] || fail "paused flag not recorded on absorb"
+  # The marker wait breaks on the FIRST absorb, so on its own it would reap
+  # before a second poll ever runs - and surviving later polls is exactly what
+  # the pause throttle is for. Hold the original liveness window afterwards so
+  # the must-not-act assertions below still cover those later polls.
+  wait_live "$pid" 30 || { reap "$pid"; fail "watcher exited for a fresh declared pause (should absorb): $(cat "$out")"; }
+  [ ! -s "$out" ] || fail "fresh paused stale printed a wake reason during absorb"
+  [ ! -s "$state/.wake-queue" ] || fail "fresh paused stale enqueued a wake during absorb"
   [ ! -e "$state/.stale-since-$key" ] || fail "a paused absorb must not start the wedge timer"
   reap "$pid"
 
@@ -685,7 +702,7 @@ test_nonterminal_stale_paused_absorbed_then_resurfaced() {
 # must surface once, while the unchanged hash must not append the same wake on
 # every watcher re-arm.
 test_exited_declared_pause_is_bounded_but_live_gate_surfaces() {
-  local dir state fakebin out capture_file statusf window key pane_hash sig pid back round wakes bare
+  local dir state fakebin out capture_file statusf window key pane_hash sig pid back round wakes bare before current i
   dir=$(make_case exited-declared-pause); state="$dir/state"; fakebin="$dir/fakebin"
   out="$dir/watch.out"; capture_file="$dir/pane.txt"; statusf="$state/held.status"
   window="test:fm-held"
@@ -703,12 +720,36 @@ test_exited_declared_pause_is_bounded_but_live_gate_surfaces() {
 
   round=1
   while [ "$round" -le 6 ]; do
+    before=$(cat "$state/.count-$key" 2>/dev/null || echo 0)
     PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
       FM_FAKE_TMUX_CURRENT_COMMAND=zsh FM_FAKE_CREW_STATE='state: stopped · source: pane · bare shell' \
       FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
       FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" >> "$out" &
     pid=$!
-    if wait_live "$pid" 15; then reap "$pid"; else wait "$pid" || fail "dead-agent watcher round $round failed"; fi
+    if [ "$round" -eq 1 ]; then
+      # The status is already backdated past the pause window with no throttle
+      # marker yet, so this round owes exactly one bounded recheck. A cold-started
+      # watcher pays several seconds of per-window capture/classify work before its
+      # first stale classification, so wait on the exit rather than a fixed budget
+      # that a loaded runner turns into a reap-before-classify race.
+      wait_for_exit "$pid" 100 || { reap "$pid"; fail "dead-agent declared pause did not emit its bounded recheck: $(cat "$out")"; }
+    else
+      # Every later round must classify the unchanged pane and stay quiet. Wait on
+      # that classification (the poll counter advancing), not on the clock, so the
+      # no-flood assertion cannot pass vacuously against a watcher reaped before it
+      # ever looked at the window.
+      i=0
+      current=$before
+      while [ "$i" -lt 100 ] && is_live_non_zombie "$pid"; do
+        current=$(cat "$state/.count-$key" 2>/dev/null || echo 0)
+        [ "$current" -gt "$before" ] && break
+        sleep 0.1
+        i=$((i + 1))
+      done
+      is_live_non_zombie "$pid" || { reap "$pid"; fail "dead-agent declared pause re-surfaced on round $round, inside its pause window: $(cat "$out")"; }
+      [ "$current" -gt "$before" ] || { reap "$pid"; fail "dead-agent watcher round $round never classified the unchanged pane"; }
+      reap "$pid"
+    fi
     round=$((round + 1))
   done
   wakes=$(awk -F '\t' -v w="$window" '$3 == "stale" && $4 == w { n++ } END { print n + 0 }' "$state/.wake-queue")
@@ -737,7 +778,7 @@ test_exited_declared_pause_is_bounded_but_live_gate_surfaces() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_for_exit "$pid" 40 || fail "captain-held dead-agent pane did not re-surface on the bounded cadence"
+  wait_for_exit "$pid" 100 || fail "captain-held dead-agent pane did not re-surface on the bounded cadence"
   grep -F "awaiting external" "$state/.wake-queue" >/dev/null \
     || fail "captain-held dead-agent pane surfaced as a stopped crew"
 
@@ -760,7 +801,7 @@ test_exited_declared_pause_is_bounded_but_live_gate_surfaces() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" >> "$out" &
   pid=$!
-  wait_for_exit "$pid" 40 || fail "live external-decision gate did not surface immediately"
+  wait_for_exit "$pid" 100 || fail "live external-decision gate did not surface immediately"
 
   # Re-arm with the stale timer already beyond the wedge threshold. This is the
   # exact unchanged-hash fallback after the immediate surface: it must retain
@@ -772,7 +813,15 @@ test_exited_declared_pause_is_bounded_but_live_gate_surfaces() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=240 FM_PAUSE_RESURFACE_SECS=999 FM_POLL=1 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" >> "$out" &
   pid=$!
-  if ! wait_live "$pid" 30; then
+  # Discarding the residual wedge timer is what this re-arm must do, so wait on
+  # that instead of a fixed liveness budget a cold-started watcher can outlast.
+  i=0
+  while [ "$i" -lt 100 ] && is_live_non_zombie "$pid"; do
+    [ ! -e "$state/.stale-since-$key" ] && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if ! is_live_non_zombie "$pid"; then
     reap "$pid"
     fail "live external-decision gate escalated on the wedge timer after its immediate surface: $(cat "$out")"
   fi
@@ -784,6 +833,188 @@ test_exited_declared_pause_is_bounded_but_live_gate_surfaces() {
   [ "$wakes" -eq 1 ] || fail "live external-decision gate should surface once, got $wakes wakes"
   [ "$bare" -eq 1 ] || fail "live external-decision gate lost its immediate bare stale surface"
   pass "exited declared-pause and captain-held panes use bounded pause cadence while a live decision gate still surfaces once"
+}
+
+# Trigger: a live, deliberately parked worker redraws its pane after the initial
+# stale notice. Static pane content masks the defect. The visible symptom is an
+# extra stale notice even though the configured pause interval has not expired.
+# Both content paths must retain the same throttle until the worker resumes, at
+# which point normal stale-work escalation must take over.
+test_live_paused_content_churn_keeps_throttle_until_resume() {
+  local mode dir state fakebin out capture_file statusf window key pane_hash sig pid round wakes i current target expected_hash back rechecks absorbs
+  for mode in static changing; do
+    dir=$(make_case "live-paused-$mode"); state="$dir/state"; fakebin="$dir/fakebin"
+    out="$dir/watch.out"; capture_file="$dir/pane.txt"; statusf="$state/held.status"
+    window="test:fm-held"
+    printf 'idle parked pane token 0\n' > "$capture_file"
+    printf 'window=%s\nkind=ship\nharness=grok\nbackend=tmux\n' "$window" > "$state/held.meta"
+    printf 'paused: awaiting the upstream release\n' > "$statusf"
+    sig=$(seen_sig "$statusf"); printf '%s' "$sig" > "$state/.seen-held_status"
+    key=$(printf '%s' "$window" | tr ':/.' '___')
+    pane_hash=$(hash_text "idle parked pane token 0")
+    printf '%s' "$pane_hash" > "$state/.hash-$key"
+    printf '1\n' > "$state/.count-$key"
+
+    round=0
+    while [ "$round" -lt 3 ]; do
+      if [ "$mode" = changing ] && [ "$round" -gt 0 ]; then
+        printf 'idle parked pane token %s\n' "$round" > "$capture_file"
+      fi
+      : > "$out"
+      PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+        FM_FAKE_TMUX_CURRENT_COMMAND=grok FM_FAKE_CREW_STATE='state: paused · source: status-log · awaiting the upstream release' \
+        FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+        FM_STALE_ESCALATE_SECS=999 FM_PAUSE_RESURFACE_SECS=999999 FM_POLL=0.2 FM_SIGNAL_GRACE=1 \
+        FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+      pid=$!
+      if [ "$round" -eq 0 ]; then
+        wait_for_exit "$pid" 100 || fail "$mode live pause did not emit its initial stale notice"
+      else
+        current=$(cat "$state/.count-$key" 2>/dev/null || echo 0)
+        if [ "$mode" = static ]; then target=$((current + 2)); else target=2; fi
+        expected_hash=$(hash_text "$(cat "$capture_file")")
+        i=0
+        while [ "$i" -lt 100 ] && is_live_non_zombie "$pid"; do
+          current=$(cat "$state/.count-$key" 2>/dev/null || echo 0)
+          if [ "$current" -ge "$target" ]; then
+            [ "$mode" = static ] || [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" = "$expected_hash" ] || {
+              sleep 0.1
+              i=$((i + 1))
+              continue
+            }
+            break
+          fi
+          sleep 0.1
+          i=$((i + 1))
+        done
+        if ! is_live_non_zombie "$pid"; then
+          reap "$pid"
+          fail "$mode live pause emitted another notice inside the unexpired pause interval: $(cat "$out")"
+        fi
+        [ "$current" -ge "$target" ] || { reap "$pid"; fail "$mode live pause did not complete its quiet stale classification"; }
+        wakes=$(awk -F '\t' -v w="$window" '$3 == "stale" && $4 == w { n++ } END { print n + 0 }' "$state/.wake-queue")
+        [ "$wakes" -eq 1 ] || { reap "$pid"; fail "$mode live pause emitted $wakes notices inside one pause interval"; }
+        reap "$pid"
+      fi
+      round=$((round + 1))
+    done
+    wakes=$(awk -F '\t' -v w="$window" '$3 == "stale" && $4 == w { n++ } END { print n + 0 }' "$state/.wake-queue")
+    [ "$wakes" -eq 1 ] || fail "$mode live pause emitted $wakes notices inside one pause interval"
+    [ -e "$state/.paused-resurfaced-$key" ] || fail "$mode live pause lost its re-surface throttle"
+    # The absorbed-pause debug line is a diagnostic, not a per-poll trace: every
+    # quiet poll above re-absorbs the same parked pane, and one line per poll
+    # would roll the size-capped triage log past the rest of the absorbed-wake
+    # history within hours.
+    absorbs=$(awk '/absorbed stale \(paused/ { n++ } END { print n + 0 }' "$state/.watch-triage.log" 2>/dev/null || echo 0)
+    [ "$absorbs" -eq 1 ] || fail "$mode live pause wrote $absorbs absorbed-pause debug lines inside one pause interval, expected one"
+  done
+
+  # The preserved throttle is a finite interval, not a suspension. Still on the
+  # churned case, age the pause and its throttle marker past a 240s window: the
+  # next redrawn pane hash - the same live-agent route the rounds above kept
+  # quiet - must recheck exactly once, as an awaiting-external recheck rather
+  # than a wedge.
+  back=$(( $(date +%s) - 500 ))
+  set_mtime "$back" "$statusf"
+  sig=$(seen_sig "$statusf"); printf '%s' "$sig" > "$state/.seen-held_status"
+  set_mtime "$back" "$state/.paused-resurfaced-$key"
+  printf 'idle parked pane token 3\n' > "$capture_file"
+  expected_hash=$(hash_text "$(cat "$capture_file")")
+  : > "$out"
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=grok FM_FAKE_CREW_STATE='state: paused · source: status-log · awaiting the upstream release' \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_STALE_ESCALATE_SECS=999 FM_PAUSE_RESURFACE_SECS=240 FM_POLL=0.2 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_for_exit "$pid" 100 || fail "churned live pause never rechecked after its configured interval expired: $(cat "$out")"
+  grep -F "awaiting external" "$out" >/dev/null || fail "expired live pause recheck was not labeled an awaiting-external recheck"
+  grep -F 'possible wedge' "$out" >/dev/null && fail "expired live pause recheck was mislabeled a possible wedge"
+  [ ! -e "$state/.stale-since-$key" ] || fail "expired live pause recheck started the wedge timer"
+  # A watcher exits on the wake it emits, so a still-zero poll count on the
+  # redrawn hash pins the recheck to the live-agent redraw route itself rather
+  # than a later unchanged-hash poll.
+  [ "$(cat "$state/.hash-$key" 2>/dev/null || true)" = "$expected_hash" ] \
+    && [ "$(cat "$state/.count-$key" 2>/dev/null || true)" = 0 ] \
+    || fail "expired live pause recheck did not fire on the redrawn pane's own poll"
+  wakes=$(awk -F '\t' -v w="$window" '$3 == "stale" && $4 == w { n++ } END { print n + 0 }' "$state/.wake-queue")
+  [ "$wakes" -eq 2 ] || fail "expired live pause interval produced $wakes notices, expected the initial notice plus one recheck"
+  rechecks=$(awk -F '\t' -v w="$window" '$3 == "stale" && $4 == w && $5 ~ /awaiting external/ { n++ } END { print n + 0 }' "$state/.wake-queue")
+  [ "$rechecks" -eq 1 ] || fail "expired live pause interval queued $rechecks rechecks, expected exactly one"
+
+  # The refreshed throttle re-absorbs the next redraw, so the recheck fires once
+  # per configured interval rather than once per pane change.
+  printf 'idle parked pane token 4\n' > "$capture_file"
+  expected_hash=$(hash_text "$(cat "$capture_file")")
+  : > "$out"
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=grok FM_FAKE_CREW_STATE='state: paused · source: status-log · awaiting the upstream release' \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_STALE_ESCALATE_SECS=999 FM_PAUSE_RESURFACE_SECS=240 FM_POLL=0.2 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  i=0
+  current=0
+  while [ "$i" -lt 100 ] && is_live_non_zombie "$pid"; do
+    current=$(cat "$state/.count-$key" 2>/dev/null || echo 0)
+    if [ "$current" -ge 2 ] && [ "$(cat "$state/.stale-$key" 2>/dev/null || true)" = "$expected_hash" ]; then
+      break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if ! is_live_non_zombie "$pid"; then
+    reap "$pid"
+    fail "refreshed live pause throttle rechecked twice inside one configured interval: $(cat "$out")"
+  fi
+  [ "$current" -ge 2 ] || { reap "$pid"; fail "refreshed live pause throttle did not complete its quiet stale classification"; }
+  wakes=$(awk -F '\t' -v w="$window" '$3 == "stale" && $4 == w { n++ } END { print n + 0 }' "$state/.wake-queue")
+  [ "$wakes" -eq 2 ] || { reap "$pid"; fail "refreshed live pause throttle emitted $wakes notices across one recheck interval"; }
+  reap "$pid"
+
+  # Resume the changing-content case. The pause throttle must clear before this
+  # static working pane starts and eventually crosses the ordinary wedge timer.
+  # The absorb-log throttle is part of that tracking, so pin it as present here:
+  # a resume that leaves it behind would silence the next pause episode's first
+  # absorbed-pause line.
+  [ -e "$state/.paused-logged-$key" ] || fail "no absorb-log throttle to clear before resume"
+  printf 'working: upstream landed, resuming\n' > "$statusf"
+  sig=$(seen_sig "$statusf"); printf '%s' "$sig" > "$state/.seen-held_status"
+  printf 'working pane after resume\n' > "$capture_file"
+  : > "$out"
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=grok FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)' \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_STALE_ESCALATE_SECS=999 FM_PAUSE_RESURFACE_SECS=999999 FM_POLL=0.2 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  i=0
+  while [ "$i" -lt 100 ] && is_live_non_zombie "$pid"; do
+    [ ! -e "$state/.paused-$key" ] && [ ! -e "$state/.paused-rechecked-$key" ] && \
+      [ ! -e "$state/.paused-resurfaced-$key" ] && [ ! -e "$state/.paused-logged-$key" ] && \
+      [ -s "$state/.stale-since-$key" ] && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  is_live_non_zombie "$pid" || { reap "$pid"; fail "resumed worker surfaced before normal stale tracking began: $(cat "$out")"; }
+  [ ! -e "$state/.paused-$key" ] || { reap "$pid"; fail "resumed worker retained its pause marker"; }
+  [ ! -e "$state/.paused-rechecked-$key" ] || { reap "$pid"; fail "resumed worker retained its pause-state recheck"; }
+  [ ! -e "$state/.paused-resurfaced-$key" ] || { reap "$pid"; fail "resumed worker retained its pause throttle"; }
+  [ ! -e "$state/.paused-logged-$key" ] || { reap "$pid"; fail "resumed worker retained its absorb-log throttle"; }
+  [ -s "$state/.stale-since-$key" ] || { reap "$pid"; fail "resumed worker did not start normal stale tracking"; }
+  reap "$pid"
+
+  printf '%s\n' $(( $(date +%s) - 500 )) > "$state/.stale-since-$key"
+  : > "$out"
+  PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
+    FM_FAKE_TMUX_CURRENT_COMMAND=grok FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)' \
+    FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" \
+    FM_STALE_ESCALATE_SECS=240 FM_PAUSE_RESURFACE_SECS=999999 FM_POLL=0.2 FM_SIGNAL_GRACE=1 \
+    FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
+  pid=$!
+  wait_for_exit "$pid" 100 || fail "resumed worker did not escalate after crossing the ordinary stale threshold"
+  grep -F 'possible wedge' "$out" >/dev/null || fail "resumed worker escalation omitted its ordinary stuck-work reason"
+  pass "static and changing live pauses share one bounded throttle, which clears on resume before ordinary stuck detection"
 }
 
 test_secondmate_paused_resurfaces_in_normal_mode() {
@@ -840,7 +1071,7 @@ test_secondmate_nonpaused_stale_remains_suppressed() {
 }
 
 test_secondmate_unpause_clears_pause_tracking() {
-  local dir state fakebin out statusf window key pid
+  local dir state fakebin out statusf window key pid i
   dir=$(make_case secondmate-unpause-clears); state="$dir/state"; fakebin="$dir/fakebin"
   out="$dir/watch.out"; statusf="$state/secondmate-resumed.status"; window="test:fm-secondmate-resumed"
   printf 'window=%s\nkind=secondmate\n' "$window" > "$state/secondmate-resumed.meta"
@@ -857,10 +1088,24 @@ test_secondmate_unpause_clears_pause_tracking() {
   : > "$state/.wedge-escalations-$key"
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  wait_live "$pid" 20 || fail "watcher exited while reconciling a resumed secondmate: $(cat "$out")"
+  # Same reason as the declared-pause absorb above: wait for the reconcile to
+  # land rather than for a fixed liveness budget, so a watcher that is merely
+  # late does not read as one that retained the markers.
+  i=0
+  while [ "$i" -lt 100 ] && is_live_non_zombie "$pid"; do
+    [ ! -e "$state/.paused-$key" ] && [ ! -e "$state/.stale-$key" ] \
+      && [ ! -e "$state/.wedge-escalations-$key" ] && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  is_live_non_zombie "$pid" || fail "watcher exited while reconciling a resumed secondmate: $(cat "$out")"
   [ ! -e "$state/.paused-$key" ] || { reap "$pid"; fail "resumed secondmate retained the pause marker"; }
   [ ! -e "$state/.stale-$key" ] || { reap "$pid"; fail "resumed secondmate retained stale tracking"; }
   [ ! -e "$state/.wedge-escalations-$key" ] || { reap "$pid"; fail "resumed secondmate retained wedge tracking"; }
+  # Clearing the markers is only half the contract: the watcher must then keep
+  # absorbing rather than surface the resumed pane. Hold the original liveness
+  # window, which the marker wait above can now break out of early.
+  wait_live "$pid" 20 || { reap "$pid"; fail "watcher exited while reconciling a resumed secondmate: $(cat "$out")"; }
   reap "$pid"
   pass "a resumed secondmate clears pause and stale tracking before stale exemption"
 }
@@ -1041,7 +1286,12 @@ test_wedge_escalation_marks_demand_deep_inspection_after_threshold() {
       FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_STALE_ESCALATE_SECS=240 FM_POLL=1 FM_SIGNAL_GRACE=1 \
       FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
     pid=$!
-    wait_for_exit "$pid" 40 || fail "watcher did not escalate on consecutive wedge round $n: $(cat "$out")"
+    # Each round cold-starts its own watcher, whose per-window capture/classify
+    # chain costs more than a 40-tick (~6.7s, one ps fork per tick) wait spends -
+    # the same measured mismatch the AFK cold-start case documents below. Wait on
+    # the same 100-tick budget so a loaded runner cannot turn a correct escalation
+    # into a reap-before-classify failure.
+    wait_for_exit "$pid" 100 || fail "watcher did not escalate on consecutive wedge round $n: $(cat "$out")"
     grep -F "escalation $n" "$out" >/dev/null || fail "round $n did not report escalation count $n: $(cat "$out")"
     if [ "$n" -lt 3 ]; then
       grep -F "demand-deep-inspection" "$out" >/dev/null && fail "round $n escalated to demand-deep-inspection before the threshold: $(cat "$out")"
@@ -1542,7 +1792,16 @@ test_afk_paused_changed_pane_hands_off_plain_stale() {
     FM_STATE_OVERRIDE="$state" FM_CREW_STATE_BIN="$fakebin/fm-crew-state.sh" FM_PAUSE_RESURFACE_SECS=240 FM_POLL=0.2 FM_SIGNAL_GRACE=1 \
     FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 "$WATCH" > "$out" &
   pid=$!
-  wait_for_exit "$pid" 40 || fail "AFK paused changed pane did not hand off a stale wake"
+  # Unseeded .hash-* means this case pays a full cold start before the stale can
+  # fire: one cycle to record the hash, then two more to reach the stably-stale
+  # count, each forking its whole per-window capture/classify chain (and the first
+  # cycle also paying the one-time PR-check migration). That is a measured
+  # 3.7-12.6s of real work, while a 40-tick wait_for_exit is only ~6.7s of wall
+  # clock - every tick pays a ps fork on top of its sleep 0.1. So the wait, not
+  # the handoff, is what ran out: the watcher emitted the correct wake in every
+  # measured run. Use the same 100-tick (~18s) budget the other watcher-startup
+  # cases in this suite already wait on.
+  wait_for_exit "$pid" 100 || fail "AFK paused changed pane did not hand off a stale wake"
   grep -Fx "stale: $window" "$out" >/dev/null || fail "AFK paused stale did not preserve its plain window identity: $(cat "$out")"
   grep -F "awaiting external" "$out" >/dev/null && fail "AFK watcher decorated a stale identity instead of handing it to the daemon"
   [ ! -e "$state/.paused-$key" ] || fail "AFK watcher recorded normal-mode pause tracking instead of handing off"
@@ -1579,6 +1838,7 @@ test_busy_pane_default_turn_age_bound_is_3600s
 test_nonterminal_stale_not_working_surfaced
 test_nonterminal_stale_paused_absorbed_then_resurfaced
 test_exited_declared_pause_is_bounded_but_live_gate_surfaces
+test_live_paused_content_churn_keeps_throttle_until_resume
 test_secondmate_paused_resurfaces_in_normal_mode
 test_secondmate_nonpaused_stale_remains_suppressed
 test_secondmate_unpause_clears_pause_tracking

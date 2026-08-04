@@ -309,6 +309,20 @@ busy_turn_over_age() {  # <task>
   [ "$(age_of "$f")" -ge "$BUSY_TURN_MAX_SECS" ]
 }
 
+# One absorbed-pause debug line per key per PAUSE_RESURFACE_SECS window: the
+# first absorb of a pause episode always logs, the identical repeats an idle
+# parked pane would otherwise append on every poll do not, so a long or churny
+# pause cannot evict the rest of the absorbed-wake history from the size-capped
+# triage log. clear_pause_state drops the throttle with the rest of the pause
+# tracking, so the next episode logs its own first absorb.
+triage_log_pause_absorb() {  # <key> <message>
+  local key=$1 msg=$2 lf
+  lf="$STATE/.paused-logged-$key"
+  [ "$(age_of "$lf")" -ge "$PAUSE_RESURFACE_SECS" ] || return 0
+  triage_log "$msg"
+  date +%s > "$lf"
+}
+
 # Absorb a stale pane under a declared external-wait pause (paused:) or a
 # dead-agent captain-held transfer, and re-surface it once every
 # PAUSE_RESURFACE_SECS for a recheck so it cannot rot invisibly. Called on any
@@ -318,7 +332,9 @@ busy_turn_over_age() {  # <task>
 # clock, a token counter) cannot keep resetting the cadence the way a hash-tied
 # timer would. A .paused-resurfaced-<key> throttle marker records the last
 # re-surface epoch so, once past the window, it fires once per window rather than
-# every poll. Advances the stale suppressor to <hash> and flags the key paused.
+# every poll. Once established, that throttle survives new idle pane hashes;
+# only a real state transition clears it. Advances the stale suppressor to
+# <hash> and flags the key paused.
 handle_paused_stale() {  # <window> <task> <hash>
   local win=$1 task=$2 h=$3 key statusf mtime age rf rf_age reason
   key=$(printf '%s' "$win" | tr ':/.' '___')
@@ -337,7 +353,7 @@ handle_paused_stale() {  # <window> <task> <hash>
     date +%s > "$rf"
     wake "$reason"
   fi
-  triage_log "absorbed stale (paused, awaiting external, age ${age}s): $win"
+  triage_log_pause_absorb "$key" "absorbed stale (paused, awaiting external, age ${age}s): $win"
 }
 
 clear_pause_state() {  # <window>
@@ -345,7 +361,8 @@ clear_pause_state() {  # <window>
   key=${win//:/_}
   key=${key//\//_}
   key=${key//./_}
-  rm -f "$STATE/.paused-$key" "$STATE/.paused-rechecked-$key" "$STATE/.paused-resurfaced-$key"
+  rm -f "$STATE/.paused-$key" "$STATE/.paused-rechecked-$key" "$STATE/.paused-resurfaced-$key" \
+    "$STATE/.paused-logged-$key"
 }
 
 clear_pause_tracking() {  # <window>
@@ -414,12 +431,14 @@ surface_nonterminal_stale() {  # <window> <hash>
   rm -f "$STATE/.stale-since-$key"
   task=$(window_to_task "$win" "$STATE")
   last=$(last_status_line "$STATE/$task.status")
+  # A surface starts a new pause episode, so drop the previous one's tracking
+  # unconditionally rather than only on the not-paused branch: both the
+  # re-surface cadence and the absorb-log window restart from this surface.
+  clear_pause_state "$win"
   if status_is_paused_or_captain_held "$last"; then
     : > "$STATE/.paused-$key"
     date +%s > "$STATE/.paused-rechecked-$key"
     date +%s > "$STATE/.paused-resurfaced-$key"
-  else
-    rm -f "$STATE/.paused-$key" "$STATE/.paused-rechecked-$key" "$STATE/.paused-resurfaced-$key"
   fi
   wake "stale: $win"
 }
@@ -1009,10 +1028,22 @@ EOF
         rm -f "$ssf" "$ewf"
       fi
       task=$(window_to_task "$w" "$STATE")
+      # Reconcile a redrawn pane that still declares the wait. A still-live parked
+      # crew classifies as none rather than paused (pause_state_class recovers the
+      # paused class only for a confidently dead agent), so the fallthrough keeps
+      # existing pause tracking instead of clearing it: dropping the re-surface
+      # throttle on a redraw would let each new hash hand the next stable stale
+      # another notice inside the same PAUSE_RESURFACE_SECS window. A crew that is
+      # working again, no longer parked, or busy still clears its tracking.
       if ! afk_present && status_is_paused_or_captain_held "$(last_status_line "$STATE/$task.status")" && [ "$busy_now" -ne 0 ]; then
         case "$(pause_state_class "$w" "$task")" in
-          paused) handle_paused_stale "$w" "$task" "$h" ;;
-          *)      clear_pause_tracking "$w" ;;
+          paused)  handle_paused_stale "$w" "$task" "$h" ;;
+          working) clear_pause_tracking "$w" ;;
+          *)       if [ -e "$pf" ]; then
+                     handle_paused_stale "$w" "$task" "$h"
+                   else
+                     clear_pause_tracking "$w"
+                   fi ;;
         esac
       else
         [ -e "$pf" ] && clear_pause_tracking "$w"
